@@ -10,7 +10,7 @@ This is not a generic backend for all V4L2 devices.
 | Codec | Decoding | Encoding |
 | --- | --- | --- |
 | H.264 / AVC | Constrained Baseline, Main, High (8-bit) | Same profiles (8-bit) |
-| H.265 / HEVC | Main, Main10 (8/10-bit) | Main (8-bit) |
+| H.265 / HEVC | Main, Main10 (8/10-bit) | Main (8-bit), Main10 (10-bit)¹ |
 | VP9 | Profiles 0 and 2 (8/10-bit) | — |
 | AV1 | Main (8/10-bit), when exposed by Iris | — |
 
@@ -24,7 +24,10 @@ This is not a generic backend for all V4L2 devices.
   startup failures, including with direct V4L2.
 - Encoding: CQP/CBR/VBR, even dimensions from 128×128 to 3840×2160, I/P frames
   with one reference; no B frames. I-frame requests produce IDR frames.
-  HEVC uses Main tier; Main10 encoding is unsupported.
+  HEVC uses Main tier unless Iris exposes the HEVC tier control.
+- ¹ Main10 encoding takes P010 input and is advertised only when Iris offers
+  P010 for HEVC, which needs the Iris 10-bit encoding series ("media: qcom:
+  iris: venc: enabled GEN2 encoding from 10bit formats").
 - Compatible DMA-BUF paths avoid raw-frame copies; cached surfaces may need
   GPU or CPU copying. PRIME1/PRIME2 import accepts single-buffer linear
   NV12/P010/BGRA/RGBA; export uses PRIME2.
