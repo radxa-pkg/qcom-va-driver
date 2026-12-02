@@ -245,6 +245,7 @@ class Decoder {
 };
 std::string find_device(bool &av1);
 std::string find_encoder_device();
+bool encoder_supports_main10(const std::string &device);
 struct EncodePicture {
     VAEncPictureParameterBufferH264 params{};
     VAEncPictureParameterBufferHEVC hevc_params{};
@@ -262,6 +263,7 @@ struct EncodeSettings {
     VAEncSequenceParameterBufferH264 sequence{};
     VAEncSequenceParameterBufferHEVC hevc_sequence{};
     bool hevc = false;
+    bool main10 = false; // VA profile is HEVC Main10 (P010 input).
     bool has_sequence = false;
     unsigned rate_control = VA_RC_CQP;
     unsigned bitrate = 0, peak_bitrate = 0, min_qp = 1, max_qp = 51;
@@ -351,6 +353,7 @@ struct Driver {
     std::string device;
     bool av1 = false;
     std::string encoder_device;
+    bool encoder_main10 = false; // Iris accepts P010 input for HEVC encoding.
     uint32_t next_id = 1;
     std::map<uint32_t, Config> configs;
     std::map<uint32_t, std::shared_ptr<Context>> contexts;

@@ -118,13 +118,25 @@ void validate_hevc(const EncodeSettings &s, const EncodePicture &p, unsigned wid
     const auto &seq = s.hevc_sequence;
     const auto &pic = p.hevc_params;
     const auto &slice = p.hevc_slices.front();
-    check(seq.general_profile_idc == 1 && seq.seq_fields.bits.chroma_format_idc == 1 &&
-              !seq.seq_fields.bits.bit_depth_luma_minus8 &&
-              !seq.seq_fields.bits.bit_depth_chroma_minus8 &&
+    // The VA config profile selects the bit depth. Main10 also accepts
+    // general_profile_idc 1, which GStreamer 1.28 vah265enc sends for Main10;
+    // the firmware writes the parameter sets with the profile set below.
+    const unsigned depth = s.main10 ? 2 : 0;
+    const bool profile_ok = seq.general_profile_idc == (s.main10 ? 2u : 1u) ||
+                            (s.main10 && seq.general_profile_idc == 1);
+    trace("HEVC sequence profile=%u chroma=%u depth=%u/%u separate-planes=%u pcm=%u "
+          "hierarchical=%u field-seq=%u ip-period=%u",
+          seq.general_profile_idc, seq.seq_fields.bits.chroma_format_idc,
+          seq.seq_fields.bits.bit_depth_luma_minus8, seq.seq_fields.bits.bit_depth_chroma_minus8,
+          seq.seq_fields.bits.separate_colour_plane_flag, seq.seq_fields.bits.pcm_enabled_flag,
+          seq.seq_fields.bits.hierachical_flag, seq.vui_fields.bits.field_seq_flag, seq.ip_period);
+    check(profile_ok && seq.seq_fields.bits.chroma_format_idc == 1 &&
+              seq.seq_fields.bits.bit_depth_luma_minus8 == depth &&
+              seq.seq_fields.bits.bit_depth_chroma_minus8 == depth &&
               !seq.seq_fields.bits.separate_colour_plane_flag &&
               !seq.seq_fields.bits.pcm_enabled_flag && !seq.seq_fields.bits.hierachical_flag &&
               !seq.vui_fields.bits.field_seq_flag && seq.ip_period <= 1,
-          "only progressive 8-bit HEVC Main I/P encoding is supported",
+          "only progressive HEVC Main (8-bit) or Main10 (10-bit) I/P encoding is supported",
           VA_STATUS_ERROR_UNIMPLEMENTED);
     check(seq.log2_min_luma_coding_block_size_minus3 <= 3 &&
               seq.log2_diff_max_min_luma_coding_block_size <= 3 &&
@@ -221,6 +233,32 @@ std::string find_encoder_device() {
             return path;
     }
     return {};
+}
+
+bool encoder_supports_main10(const std::string &device) {
+    // Iris lists raw formats for the coded format selected on CAPTURE, so
+    // select HEVC before looking for P010 (V4L2 stateful encoder interface).
+    int fd = open(device.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    bool found = false;
+    v4l2_format fmt{};
+    fmt.type = CAPTURE;
+    fmt.fmt.pix_mp.width = 1920;
+    fmt.fmt.pix_mp.height = 1080;
+    fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_HEVC;
+    if (!call(fd, VIDIOC_S_FMT, &fmt) && fmt.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_HEVC) {
+        v4l2_fmtdesc desc{};
+        desc.type = OUTPUT;
+        while (!found && !call(fd, VIDIOC_ENUM_FMT, &desc)) {
+            found = desc.pixelformat == V4L2_PIX_FMT_P010;
+            ++desc.index;
+        }
+    }
+    close(fd);
+    trace("encoder %s HEVC Main10 (P010 input) %s", device.c_str(),
+          found ? "supported" : "unsupported");
+    return found;
 }
 
 void render_encode_buffer(EncodeSettings &s, EncodePicture &p, const Buffer &b) {
@@ -341,6 +379,7 @@ struct Encoder::Impl {
     int current_qp = -1;
     std::unique_ptr<SurfaceCopier> copier;
     unsigned width, height, stride = 0, storage_height = 0, input_size = 0, input_count = 0;
+    unsigned fourcc = VA_FOURCC_NV12; // VA fourcc of the raw input (NV12 or P010).
     bool output_on = false, capture_on = false, failed = false;
     uint64_t token = 0;
     VASurfaceID last_reference = VA_INVALID_SURFACE;
@@ -575,6 +614,10 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
               !(height & 1),
           "unsupported visible encoder dimensions", VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED);
     validate(s, p, width, height);
+    const bool main10 = profile == VAProfileHEVCMain10;
+    check(s.main10 == main10, "encode settings do not match the VA profile",
+          VA_STATUS_ERROR_INVALID_PARAMETER);
+    const unsigned raw_format = main10 ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
     auto impl = std::make_unique<Impl>(
         width, height, s, s.hevc ? 1 : p.params.pic_fields.bits.entropy_coding_mode_flag);
     auto &e = *impl;
@@ -600,11 +643,15 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
     fmt.type = OUTPUT;
     fmt.fmt.pix_mp.width = width;
     fmt.fmt.pix_mp.height = height;
-    fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+    fmt.fmt.pix_mp.pixelformat = raw_format;
     fmt.fmt.pix_mp.field = V4L2_FIELD_NONE;
-    checked(e.fd, VIDIOC_S_FMT, &fmt, "encoder S_FMT NV12");
-    check(fmt.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12 && fmt.fmt.pix_mp.num_planes == 1,
-          "unsupported Iris encoder input layout");
+    checked(e.fd, VIDIOC_S_FMT, &fmt, "encoder S_FMT raw input");
+    // Iris without 10-bit encode support substitutes NV12 for P010.
+    check(fmt.fmt.pix_mp.pixelformat == raw_format,
+          "Iris does not support the encoder input format",
+          main10 ? VA_STATUS_ERROR_UNSUPPORTED_PROFILE : VA_STATUS_ERROR_OPERATION_FAILED);
+    check(fmt.fmt.pix_mp.num_planes == 1, "unsupported Iris encoder input layout");
+    e.fourcc = main10 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
     e.stride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
     e.storage_height = fmt.fmt.pix_mp.height;
     e.input_size = fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
@@ -615,7 +662,8 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
     crop.r.height = height;
     checked(e.fd, VIDIOC_S_SELECTION, &crop, "encoder S_SELECTION");
     if (s.hevc) {
-        e.control(V4L2_CID_MPEG_VIDEO_HEVC_PROFILE, V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+        e.control(V4L2_CID_MPEG_VIDEO_HEVC_PROFILE, main10 ? V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10
+                                                           : V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
         e.control(V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
                   hevc_level_control(s.hevc_sequence.general_level_idc));
         v4l2_queryctrl tier{};
@@ -691,6 +739,7 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
             check(ptr != MAP_FAILED, "mmap encoder buffer");
             m->mapping = ptr;
             if (type == OUTPUT) {
+                m->fourcc = e.fourcc;
                 m->stride = e.stride;
                 m->storage_height = e.storage_height;
                 m->width = e.width;
@@ -716,9 +765,9 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
     type = CAPTURE;
     checked(e.fd, VIDIOC_STREAMON, &type, "encoder STREAMON CAPTURE");
     e.capture_on = true;
-    trace("encoder %s %ux%u stride=%u storage-height=%u size=%u RC=%u queue=%s", device.c_str(),
-          width, height, e.stride, e.storage_height, e.input_size, s.rate_control,
-          e.import ? "dmabuf" : "mmap");
+    trace("encoder %s %ux%u fourcc=%#x stride=%u storage-height=%u size=%u RC=%u queue=%s",
+          device.c_str(), width, height, e.fourcc, e.stride, e.storage_height, e.input_size,
+          s.rate_control, e.import ? "dmabuf" : "mmap");
     impl_ = std::move(impl);
 }
 Encoder::~Encoder() = default;
@@ -734,7 +783,10 @@ std::shared_ptr<EncodeTask> Encoder::encode(const EncodeSettings &s, const Encod
     check(deblocking(p, s.hevc) == e.filter, "changing deblocking requires a new context",
           VA_STATUS_ERROR_UNIMPLEMENTED);
     check((s.hevc
-               ? s.hevc_sequence.general_level_idc == e.settings.hevc_sequence.general_level_idc &&
+               ? s.hevc_sequence.general_profile_idc ==
+                         e.settings.hevc_sequence.general_profile_idc &&
+                     s.hevc_sequence.general_level_idc ==
+                         e.settings.hevc_sequence.general_level_idc &&
                      s.hevc_sequence.general_tier_flag == e.settings.hevc_sequence.general_tier_flag
                : s.sequence.level_idc == e.settings.sequence.level_idc &&
                      p.params.pic_fields.bits.entropy_coding_mode_flag == e.entropy) &&
@@ -773,7 +825,7 @@ std::shared_ptr<EncodeTask> Encoder::encode(const EncodeSettings &s, const Encod
                  : p.params.pic_fields.bits.reference_pic_flag,
           "non-reference encoding unsupported", VA_STATUS_ERROR_UNIMPLEMENTED);
     auto memory = input->memory;
-    check(memory && memory->fourcc == VA_FOURCC_NV12 && memory->width >= e.width &&
+    check(memory && memory->fourcc == e.fourcc && memory->width >= e.width &&
               memory->height >= e.height,
           "invalid encoder input surface", VA_STATUS_ERROR_INVALID_SURFACE);
     check(!output.coded_mapped, "coded buffer is mapped", VA_STATUS_ERROR_SURFACE_BUSY);
@@ -823,6 +875,7 @@ std::shared_ptr<EncodeTask> Encoder::encode(const EncodeSettings &s, const Encod
             // GPU-write an Iris MMAP allocation with cached CPU aliases.
             if (!e.staging[index]) {
                 auto m = std::make_shared<Memory>();
+                m->fourcc = e.fourcc;
                 m->width = e.width;
                 m->height = e.height;
                 m->stride = e.stride;

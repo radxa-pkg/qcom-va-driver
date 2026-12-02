@@ -43,6 +43,8 @@ report successful recovery.
 The FFmpeg, async, and writable-export tests accept `--hevc` to exercise HEVC
 Main instead of H.264. The HEVC async test also checks rejected picture types,
 tiles, partial slices, invalid QP/filter values, and long-term references.
+The FFmpeg test also accepts `--main10` to exercise HEVC Main10 from P010
+input; this needs an Iris kernel with 10-bit encoding.
 
 Place generated streams and logs under `tmp/`. The async and writable-export
 programs take an existing output directory as their first argument.

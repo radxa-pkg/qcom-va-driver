@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -217,10 +218,19 @@ int main(int argc, char **argv) {
     int major, minor;
     expect(vaInitialize(display, &major, &minor));
     if (hevc) {
-        VAConfigID unsupported;
+        // Main10 encoding is only available with Iris 10-bit encode support.
+        std::vector<VAEntrypoint> entrypoints(vaMaxNumEntrypoints(display));
+        int count = 0;
+        expect(vaQueryConfigEntrypoints(display, VAProfileHEVCMain10, entrypoints.data(), &count));
+        entrypoints.resize(count);
+        bool main10 = std::find(entrypoints.begin(), entrypoints.end(), VAEntrypointEncSlice) !=
+                      entrypoints.end();
+        VAConfigID main10_config;
         expect(vaCreateConfig(display, VAProfileHEVCMain10, VAEntrypointEncSlice, nullptr, 0,
-                              &unsupported),
-               VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT);
+                              &main10_config),
+               main10 ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT);
+        if (main10)
+            expect(vaDestroyConfig(display, main10_config));
         for (unsigned invalid = 1; invalid <= 6; ++invalid) {
             Session s(display);
             if (invalid == 6) {

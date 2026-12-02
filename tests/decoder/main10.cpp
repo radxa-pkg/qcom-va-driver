@@ -219,6 +219,45 @@ int main() {
         av1_rejected_pictures(display);
         av1_slice_buffer_pairing(display);
     }
+    // Main10 encoding is optional (it needs Iris 10-bit encode support). When
+    // advertised, it is 10-bit only: Iris encodes Main10 from P010, never NV12.
+    std::vector<VAEntrypoint> entrypoints(vaMaxNumEntrypoints(display));
+    int entrypoint_count = 0;
+    expect(vaQueryConfigEntrypoints(display, VAProfileHEVCMain10, entrypoints.data(),
+                                    &entrypoint_count));
+    entrypoints.resize(entrypoint_count);
+    if (std::find(entrypoints.begin(), entrypoints.end(), VAEntrypointEncSlice) !=
+        entrypoints.end()) {
+        VAConfigAttrib rt{VAConfigAttribRTFormat, 0};
+        expect(vaGetConfigAttributes(display, VAProfileHEVCMain10, VAEntrypointEncSlice, &rt, 1));
+        require(rt.value == VA_RT_FORMAT_YUV420_10, "Main10 encoding must be 10-bit only");
+        VAConfigID config;
+        rt.value = VA_RT_FORMAT_YUV420;
+        expect(vaCreateConfig(display, VAProfileHEVCMain10, VAEntrypointEncSlice, &rt, 1, &config),
+               VA_STATUS_ERROR_ATTR_NOT_SUPPORTED);
+        rt.value = VA_RT_FORMAT_YUV420_10;
+        expect(vaCreateConfig(display, VAProfileHEVCMain10, VAEntrypointEncSlice, &rt, 1, &config));
+        unsigned n = 0;
+        expect(vaQuerySurfaceAttributes(display, config, nullptr, &n));
+        std::vector<VASurfaceAttrib> attrs(n);
+        expect(vaQuerySurfaceAttributes(display, config, attrs.data(), &n));
+        bool nv12 = false, p010 = false;
+        for (const auto &a : attrs) {
+            if (a.type == VASurfaceAttribPixelFormat) {
+                nv12 |= a.value.value.i == VA_FOURCC_NV12;
+                p010 |= a.value.value.i == VA_FOURCC_P010;
+            }
+        }
+        require(p010 && !nv12, "Main10 encoding surface formats");
+        expect(vaDestroyConfig(display, config));
+        std::puts("Main10 encoding advertised: 10-bit config/surface checks passed");
+    } else {
+        VAConfigID config;
+        expect(
+            vaCreateConfig(display, VAProfileHEVCMain10, VAEntrypointEncSlice, nullptr, 0, &config),
+            VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT);
+        std::puts("Main10 encoding not advertised by this Iris kernel");
+    }
     VAConfigAttrib attr{VAConfigAttribRTFormat, 0};
     expect(vaGetConfigAttributes(display, VAProfileVP9Profile2, VAEntrypointVLD, &attr, 1));
     require(attr.value == VA_RT_FORMAT_YUV420_10, "VP9 profile 2 remains 10-bit");

@@ -93,14 +93,15 @@ static bool supported(const Driver &d, VAProfile p) {
 static bool encode_supported(const Driver &d, VAProfile p, VAEntrypoint e) {
     return !d.encoder_device.empty() && e == VAEntrypointEncSlice &&
            (p == VAProfileH264ConstrainedBaseline || p == VAProfileH264Main ||
-            p == VAProfileH264High || p == VAProfileHEVCMain);
+            p == VAProfileH264High || p == VAProfileHEVCMain ||
+            (p == VAProfileHEVCMain10 && d.encoder_main10));
 }
 static unsigned encode_attribute(VAConfigAttribType type, VAProfile profile) {
     (void)profile; // HEVC attributes are only available in libva >= 1.13.
     switch (type) {
 #if VA_CHECK_VERSION(1, 13, 0)
     case VAConfigAttribEncHEVCFeatures: {
-        if (profile != VAProfileHEVCMain)
+        if (!is_hevc(profile))
             return VA_ATTRIB_NOT_SUPPORTED;
         // Iris generates the parameter sets and chooses coding tools itself.
         VAConfigAttribValEncHEVCFeatures features{};
@@ -111,7 +112,7 @@ static unsigned encode_attribute(VAConfigAttribType type, VAProfile profile) {
         return features.value;
     }
     case VAConfigAttribEncHEVCBlockSizes: {
-        if (profile != VAProfileHEVCMain)
+        if (!is_hevc(profile))
             return VA_ATTRIB_NOT_SUPPORTED;
         VAConfigAttribValEncHEVCBlockSizes sizes{};
         sizes.bits.log2_max_coding_tree_block_size_minus3 = 2;
@@ -121,7 +122,8 @@ static unsigned encode_attribute(VAConfigAttribType type, VAProfile profile) {
     }
 #endif
     case VAConfigAttribRTFormat:
-        return VA_RT_FORMAT_YUV420;
+        // Main10 encoding takes P010 only; Iris has no 8-bit to Main10 path.
+        return profile == VAProfileHEVCMain10 ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
     case VAConfigAttribRateControl:
         return VA_RC_CQP | VA_RC_CBR | VA_RC_VBR;
     case VAConfigAttribEncPackedHeaders:
@@ -155,6 +157,8 @@ static unsigned profile_format(VAProfile p) {
     return VA_RT_FORMAT_YUV420;
 }
 static unsigned render_formats(VAProfile profile, VAEntrypoint entrypoint) {
+    if (entrypoint == VAEntrypointEncSlice)
+        return encode_attribute(VAConfigAttribRTFormat, profile);
     return entrypoint == VAEntrypointVideoProc
                ? (VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10 | VA_RT_FORMAT_RGB32)
                : profile_format(profile);
@@ -341,7 +345,7 @@ API(
                   "unsupported encoder config attribute", VA_STATUS_ERROR_ATTR_NOT_SUPPORTED);
             auto value = encode_attribute(type, p);
             check(!(attrs[i].value & ~value) &&
-                      (type != VAConfigAttribRTFormat || attrs[i].value == VA_RT_FORMAT_YUV420),
+                      (type != VAConfigAttribRTFormat || attrs[i].value == value),
                   "unsupported encoder attribute", VA_STATUS_ERROR_ATTR_NOT_SUPPORTED);
             if (attrs[i].type == VAConfigAttribRateControl) {
                 check(attrs[i].value == VA_RC_CQP || attrs[i].value == VA_RC_CBR ||
@@ -405,7 +409,8 @@ API(
         a[n++].value.value.i = VA_FOURCC_BGRA;
         a[n] = a[0];
         a[n++].value.value.i = VA_FOURCC_RGBA;
-    } else if (values[0] != VA_FOURCC_NV12 && (profile_format(profile) & VA_RT_FORMAT_YUV420)) {
+    } else if (values[0] != VA_FOURCC_NV12 &&
+               (render_formats(profile, config.entrypoint) & VA_RT_FORMAT_YUV420)) {
         a[n] = a[0];
         a[n++].value.value.i = VA_FOURCC_NV12;
     } if (!attrs) {
@@ -609,7 +614,9 @@ API(
           "invalid context dimensions", VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED);
     auto c = std::make_shared<Context>(); c->profile = config.profile;
     c->entrypoint = config.entrypoint; c->encode_settings.rate_control = config.rate_control;
-    c->encode_settings.hevc = is_hevc(c->profile); if (c->entrypoint == VAEntrypointEncSlice)
+    c->encode_settings.hevc = is_hevc(c->profile);
+    c->encode_settings.main10 = c->profile == VAProfileHEVCMain10;
+    if (c->entrypoint == VAEntrypointEncSlice)
         check(w <= 3840 && h <= 2160 && !(w & 1) && !(h & 1), "unsupported encoder dimensions",
               VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED);
     for (int i = 0; i < count; ++i) surface(d, targets[i]); c->width = w; c->height = h;
@@ -1204,6 +1211,8 @@ extern "C" VAStatus __vaDriverInit_1_0(VADriverContextP ctx) {
         auto d = std::make_unique<Driver>();
         d->device = find_device(d->av1);
         d->encoder_device = find_encoder_device();
+        d->encoder_main10 =
+            !d->encoder_device.empty() && encoder_supports_main10(d->encoder_device);
         ctx->version_major = VA_MAJOR_VERSION;
         ctx->version_minor = VA_MINOR_VERSION;
         ctx->max_profiles = 9;
