@@ -72,7 +72,10 @@ std::shared_ptr<Memory> allocate_surface(int render_fd, unsigned width, unsigned
     m->height = height;
     m->fourcc = fourcc;
     unsigned bytes_per_sample = is_rgb(fourcc) ? 4 : fourcc == VA_FOURCC_P010 ? 2 : 1;
-    m->stride = (width * bytes_per_sample + 127) & ~127u;
+    // Iris aligns linear P010 rows to 256 bytes (NV12 to 128) for both the
+    // encoder input and decoder output; match it so surfaces can be shared.
+    unsigned pitch_align = fourcc == VA_FOURCC_P010 ? 256 : 128;
+    m->stride = (width * bytes_per_sample + pitch_align - 1) & ~(pitch_align - 1);
     m->storage_height = (height + 31) & ~31u;
     long page_size = sysconf(_SC_PAGESIZE);
     check(page_size > 0, "cannot determine page size");
