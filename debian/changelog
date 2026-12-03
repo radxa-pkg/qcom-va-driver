@@ -1,3 +1,16 @@
+qcom-va-driver (1.2.0-1) unstable; urgency=medium
+
+  * Add HEVC Main10 encoding from P010 input when Iris supports it.
+  * Install the driver as qcom_drv_video.so, keeping the msm and v4l2 names
+    as symlinks.
+  * Add a tests option to build and install the hardware tests.
+  * Fix DMA-BUF imports whose chroma plane is off the row grid, copying
+    misaligned imports on the CPU.
+  * Honour chroma_skew in the Vulkan video processing backend.
+  * Require an initial H.264 intra picture when decoding.
+
+ -- Xilin Wu <sophon@radxa.com>  Thu, 03 Dec 2026 09:57:16 +0800
+
 qcom-va-driver (1.1.1-1) unstable; urgency=medium
 
   * Provide and conflict with libva-v4l2 to support full package replacement
