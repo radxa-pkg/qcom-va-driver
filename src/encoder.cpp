@@ -807,8 +807,6 @@ std::shared_ptr<EncodeTask> Encoder::encode(const EncodeSettings &s, const Encod
                      s.hevc_sequence.general_tier_flag == e.settings.hevc_sequence.general_tier_flag
                : s.sequence.level_idc == e.settings.sequence.level_idc &&
                      p.params.pic_fields.bits.entropy_coding_mode_flag == e.entropy) &&
-              s.fps_num == e.settings.fps_num && s.fps_den == e.settings.fps_den &&
-              s.bitrate == e.settings.bitrate && s.peak_bitrate == e.settings.peak_bitrate &&
               s.min_qp == e.settings.min_qp && s.max_qp == e.settings.max_qp,
           "changing encoder settings requires a new context", VA_STATUS_ERROR_UNIMPLEMENTED);
     const bool idr =
@@ -857,6 +855,21 @@ std::shared_ptr<EncodeTask> Encoder::encode(const EncodeSettings &s, const Encod
         // QP change or forced IDR so they cannot affect an earlier queued frame.
         if ((s.rate_control == VA_RC_CQP && qp != e.current_qp) || (intra && e.token))
             e.finish();
+        if (s.fps_num != e.settings.fps_num || s.fps_den != e.settings.fps_den) {
+            set_frame_interval(e.fd, s.fps_num, s.fps_den, e.capture_interval);
+            e.settings.fps_num = s.fps_num;
+            e.settings.fps_den = s.fps_den;
+        }
+        if (s.rate_control != VA_RC_CQP) {
+            if (s.bitrate != e.settings.bitrate) {
+                e.control(V4L2_CID_MPEG_VIDEO_BITRATE, s.bitrate);
+                e.settings.bitrate = s.bitrate;
+            }
+            if (s.peak_bitrate != e.settings.peak_bitrate) {
+                e.control(V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, s.peak_bitrate);
+                e.settings.peak_bitrate = s.peak_bitrate;
+            }
+        }
         if (e.jobs.size() == e.input_count + e.capture.size()) {
             auto task = e.jobs.begin()->second->task;
             check(e.wait(task, VA_TIMEOUT_INFINITE), "encoder timed out",
