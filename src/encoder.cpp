@@ -26,6 +26,21 @@ void checked(int fd, unsigned long command, void *arg, const char *name) {
     if (call(fd, command, arg) < 0)
         throw Error(VA_STATUS_ERROR_ENCODING_ERROR, std::string(name) + ": " + strerror(errno));
 }
+// S_PARM on OUTPUT sets the frame rate and the coded frame interval (V4L2
+// stateful encoder interface). Set CAPTURE only where the driver keeps a
+// separate coded interval: older Iris kernels take the rate for rate control
+// from it, newer ones reject S_PARM on CAPTURE.
+void set_frame_interval(int fd, unsigned fps_num, unsigned fps_den, bool capture_interval) {
+    for (unsigned type : {OUTPUT, CAPTURE}) {
+        if (type == CAPTURE && !capture_interval)
+            break;
+        v4l2_streamparm parm{};
+        parm.type = type;
+        parm.parm.output.timeperframe.numerator = fps_den;
+        parm.parm.output.timeperframe.denominator = fps_num;
+        checked(fd, VIDIOC_S_PARM, &parm, "encoder S_PARM");
+    }
+}
 struct QueueBuffer {
     v4l2_plane plane{};
     v4l2_buffer buffer{};
@@ -380,6 +395,7 @@ struct Encoder::Impl {
     std::unique_ptr<SurfaceCopier> copier;
     unsigned width, height, stride = 0, storage_height = 0, input_size = 0, input_count = 0;
     unsigned fourcc = VA_FOURCC_NV12; // VA fourcc of the raw input (NV12 or P010).
+    bool capture_interval = false;    // CAPTURE has its own frame interval.
     bool output_on = false, capture_on = false, failed = false;
     uint64_t token = 0;
     VASurfaceID last_reference = VA_INVALID_SURFACE;
@@ -639,6 +655,13 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
     checked(e.fd, VIDIOC_S_FMT, &fmt, "encoder S_FMT coded format");
     check(fmt.fmt.pix_mp.pixelformat == (s.hevc ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264),
           "Iris does not support the requested encode format", VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
+    v4l2_fmtdesc desc{};
+    desc.type = CAPTURE;
+    while (!call(e.fd, VIDIOC_ENUM_FMT, &desc)) {
+        if (desc.pixelformat == fmt.fmt.pix_mp.pixelformat)
+            e.capture_interval = desc.flags & V4L2_FMT_FLAG_ENC_CAP_FRAME_INTERVAL;
+        ++desc.index;
+    }
     fmt = {};
     fmt.type = OUTPUT;
     fmt.fmt.pix_mp.width = width;
@@ -701,13 +724,7 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
     e.control(s.hevc ? V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP : V4L2_CID_MPEG_VIDEO_H264_MIN_QP, s.min_qp);
     e.control(s.hevc ? V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP : V4L2_CID_MPEG_VIDEO_H264_MAX_QP, s.max_qp);
     e.configure_deblocking();
-    for (unsigned type : {CAPTURE, OUTPUT}) {
-        v4l2_streamparm parm{};
-        parm.type = type;
-        parm.parm.output.timeperframe.numerator = s.fps_den;
-        parm.parm.output.timeperframe.denominator = s.fps_num;
-        checked(e.fd, VIDIOC_S_PARM, &parm, "encoder S_PARM");
-    }
+    set_frame_interval(e.fd, s.fps_num, s.fps_den, e.capture_interval);
     // Iris sizes coded buffers differently when rate control is disabled.
     // Refresh CAPTURE after controls, before allocating either queue.
     fmt = {};
