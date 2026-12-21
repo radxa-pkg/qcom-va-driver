@@ -65,9 +65,9 @@ depends on content and pipeline.
   and NOSHOW buffer recycling (required for AV1).
 - C++17 compiler, Meson ≥ 0.61, Ninja, pkg-config, libva ≥ 1.10 and libdrm
   development libraries. GPU-copy also requires EGL, GLES 3.2, and GBM.
-- CDSP VPP is enabled by default and requires a Linux ARM64 build machine,
-  GHC and `syb`. Use `-Dqaic=system` to select an installed QAIC toolchain.
-  Use `-Dcdsp_vpp=disabled` to skip its dependencies and downloads.
+- CDSP VPP is enabled by default. Its bundled toolchain requires a Linux ARM64
+  build machine, GHC and `syb`; system QAIC and Hexagon toolchains are also
+  supported. Use `-Dcdsp_vpp=disabled` to skip its dependencies and downloads.
 
 ## Build and install
 
@@ -111,7 +111,7 @@ vainfo --display drm --device /dev/dri/renderD128
 By default, Meson downloads pinned QAIC and Hexagon Open Access **19.0.02**,
 using system FastRPC or a source fallback. No full SDK is needed. Arch packaging
 enables CDSP; Debian disables it. See
-[CDSP build and runtime requirements](src/cdsp/README.md) for system QAIC
+[CDSP build and runtime requirements](src/cdsp/README.md) for system toolchain
 selection.
 
 Both CDSP and Vulkan support NV12/P010 cropping, scaling, conversion and

@@ -26,12 +26,13 @@ vpp_args = []
 vpp_dependencies = []
 cdsp_option = get_option('cdsp_vpp')
 qaic_option = get_option('qaic')
+hexagon_option = get_option('hexagon')
 fs = import('fs')
 have_cdsp_vpp = false
 if not cdsp_option.disabled()
-  supported_build = build_machine.system() == 'linux' and build_machine.cpu_family() == 'aarch64'
+  supported_build = build_machine.system() == 'linux' and (hexagon_option == 'system' or build_machine.cpu_family() == 'aarch64')
   if cdsp_option.enabled() and not supported_build
-    error('cdsp_vpp requires a Linux ARM64 build machine (Open Access 19.0.02)')
+    error('cdsp_vpp requires a system Hexagon toolchain or a Linux ARM64 build machine for the bundled toolchain')
   endif
   if supported_build
     if qaic_option == 'system'
@@ -43,6 +44,20 @@ if not cdsp_option.disabled()
       endif
     else
       have_cdsp_vpp = find_program('ghc', native: true, required: cdsp_option).found()
+    endif
+    if have_cdsp_vpp and hexagon_option == 'system'
+      hexagon_cc = find_program(get_option('hexagon_cc'), native: true, required: cdsp_option)
+      hexagon_include_dir = get_option('hexagon_include_dir')
+      hexagon_lib_dir = get_option('hexagon_lib_dir')
+      have_cdsp_vpp = hexagon_cc.found() and fs.is_dir(hexagon_include_dir) and fs.is_dir(hexagon_lib_dir)
+      if cdsp_option.enabled() and hexagon_cc.found()
+        if not fs.is_dir(hexagon_include_dir)
+          error('System Hexagon include directory does not exist: ' + hexagon_include_dir)
+        endif
+        if not fs.is_dir(hexagon_lib_dir)
+          error('System Hexagon library directory does not exist: ' + hexagon_lib_dir)
+        endif
+      endif
     endif
   endif
 endif
