@@ -4,10 +4,13 @@ if build_machine.system() != 'linux' or build_machine.cpu_family() != 'aarch64'
   error('cdsp_vpp requires a Linux ARM64 build machine (Open Access 19.0.02)')
 endif
 python = import('python').find_installation()
-qaic_project = subproject('qaic')
-qaic = qaic_project.get_variable('qaic')
-qaic_idl_dir = qaic_project.get_variable('qaic_idl_dir')
+if qaic_option == 'bundled'
+  qaic_project = subproject('qaic')
+  qaic = qaic_project.get_variable('qaic')
+  qaic_idl_dir = qaic_project.get_variable('qaic_idl_dir')
+endif
 hexagon = subproject('hexagon').get_variable('hexagon_tools')
+summary('QAIC', qaic_option)
 
 cc = meson.get_compiler('c')
 # Some distributions ship libcdsprpc without a pkg-config file.

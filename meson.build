@@ -25,6 +25,8 @@ summary('GPU surface copy', have_gpu_copy)
 vpp_args = []
 vpp_dependencies = []
 cdsp_option = get_option('cdsp_vpp')
+qaic_option = get_option('qaic')
+fs = import('fs')
 have_cdsp_vpp = false
 if not cdsp_option.disabled()
   supported_build = build_machine.system() == 'linux' and build_machine.cpu_family() == 'aarch64'
@@ -32,7 +34,16 @@ if not cdsp_option.disabled()
     error('cdsp_vpp requires a Linux ARM64 build machine (Open Access 19.0.02)')
   endif
   if supported_build
-    have_cdsp_vpp = find_program('ghc', native: true, required: cdsp_option).found()
+    if qaic_option == 'system'
+      qaic = find_program('qaic', native: true, required: cdsp_option)
+      qaic_idl_dir = get_option('qaic_idl_dir')
+      have_cdsp_vpp = qaic.found() and fs.is_dir(qaic_idl_dir)
+      if cdsp_option.enabled() and qaic.found() and not fs.is_dir(qaic_idl_dir)
+        error('System QAIC IDL directory does not exist: ' + qaic_idl_dir)
+      endif
+    else
+      have_cdsp_vpp = find_program('ghc', native: true, required: cdsp_option).found()
+    endif
   endif
 endif
 if have_cdsp_vpp
