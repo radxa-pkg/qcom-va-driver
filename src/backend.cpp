@@ -1123,6 +1123,11 @@ API(
     check(type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, "export requires DRM PRIME2",
           VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE);
     auto s = surface(d, id); synchronize(d, s);
+    // Iris selects CAPTURE storage at decode time. Decline GstVA's read/write
+    // probe before it pins a second allocation and serializes vaEndPicture.
+    if (s->prefer_native_capture && !s->token && !s->memory &&
+        flags == (VA_EXPORT_SURFACE_READ_WRITE | VA_EXPORT_SURFACE_SEPARATE_LAYERS))
+        return VA_STATUS_ERROR_INVALID_SURFACE;
     // GPU producers such as Sunshine render into exported encoder input.
     // Independent storage is writable: Iris CAPTURE allocations
     // may still be decoder references and have cached CPU aliases.
