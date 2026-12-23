@@ -41,6 +41,19 @@ static bool same_buffer(int a, int b) {
     return a >= 0 && b >= 0 && !fstat(a, &x) && !fstat(b, &y) && x.st_dev == y.st_dev &&
            x.st_ino == y.st_ino;
 }
+#ifndef VPP_NO_CDSP
+static std::vector<fastrpc_mem_map> persistent_maps;
+static bool retire_persistent_map(const fastrpc_mem_unmap &unmap) {
+    auto matches = [&unmap](const fastrpc_mem_map &map) {
+        return map.fd == unmap.fd && map.vaddrout == unmap.vaddr && map.length == unmap.length;
+    };
+    auto map = std::find_if(persistent_maps.begin(), persistent_maps.end(), matches);
+    if (map == persistent_maps.end())
+        return false;
+    persistent_maps.erase(map);
+    return true;
+}
+#endif
 extern "C" VkResult vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info,
                                      const VkAllocationCallbacks *callbacks,
                                      VkDeviceMemory *memory) {
@@ -80,10 +93,18 @@ extern "C" int ioctl(int fd, unsigned long request, ...) noexcept {
 #endif
     int result = real(fd, request, arg);
 #ifndef VPP_NO_CDSP
-    if (!result && request == FASTRPC_IOCTL_MEM_MAP)
-        ++maps;
-    if (!result && request == FASTRPC_IOCTL_MEM_UNMAP)
-        ++unmaps;
+    if (!result && request == FASTRPC_IOCTL_MEM_MAP && arg) {
+        auto *map = static_cast<fastrpc_mem_map *>(arg);
+        if (map->flags == FASTRPC_MAP_STATIC) {
+            persistent_maps.push_back(*map);
+            ++maps;
+        }
+    }
+    if (!result && request == FASTRPC_IOCTL_MEM_UNMAP && arg) {
+        auto *unmap = static_cast<fastrpc_mem_unmap *>(arg);
+        if (retire_persistent_map(*unmap))
+            ++unmaps;
+    }
 #endif
     if (!result && both)
         ++direct_calls;
