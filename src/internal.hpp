@@ -101,6 +101,7 @@ struct Surface {
     // An export before the first picture may be cached by the consumer for
     // this surface's whole lifetime (Chromium's NativePixmap frame pool).
     bool persistent_export = false;
+    bool prefer_native_capture = false;
     std::weak_ptr<Decoder> decoder;
     uint64_t token = 0;
     std::atomic<VAStatus> status{VA_STATUS_SUCCESS};
