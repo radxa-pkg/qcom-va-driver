@@ -534,6 +534,7 @@ API(
                       : format == VA_RT_FORMAT_YUV420_10 ? VA_FOURCC_P010
                                                          : VA_FOURCC_NV12;
     unsigned memory_type = VA_SURFACE_ATTRIB_MEM_TYPE_VA; const void *external = nullptr;
+    unsigned usage = VA_SURFACE_ATTRIB_USAGE_HINT_GENERIC;
     bool explicit_modifier = false; for (unsigned i = 0; i < nattrs; ++i) {
         if (!(attrs[i].flags & VA_SURFACE_ATTRIB_SETTABLE))
             continue;
@@ -568,7 +569,9 @@ API(
             fourcc = requested;
         } else if (attrs[i].type == VASurfaceAttribMemoryType)
             memory_type = attrs[i].value.value.i;
-        else if (attrs[i].type != VASurfaceAttribUsageHint)
+        else if (attrs[i].type == VASurfaceAttribUsageHint)
+            usage = attrs[i].value.value.i;
+        else
             throw Error(VA_STATUS_ERROR_ATTR_NOT_SUPPORTED, "unsupported surface attribute");
     } check(memory_type == VA_SURFACE_ATTRIB_MEM_TYPE_VA ||
                 memory_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME ||
@@ -588,6 +591,8 @@ API(
         auto s = std::make_shared<Surface>();
         s->memory = imported;
         s->persistent_export = bool(imported);
+        s->prefer_native_capture = fourcc == VA_FOURCC_NV12 && !explicit_modifier &&
+                                   usage == VA_SURFACE_ATTRIB_USAGE_HINT_DECODER;
         s->width = w;
         s->height = h;
         s->allocation_count = count;
