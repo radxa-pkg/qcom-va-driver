@@ -254,7 +254,7 @@ class Decoder {
     void open_session();
     void allocate(unsigned type, unsigned count, std::vector<std::shared_ptr<Memory>> &pool);
     void configure_capture();
-    void pump(int timeout_ms);
+    void pump(int timeout_ms, bool check_events = false);
     void requeue();
     void recover_picture(uint64_t token);
     void fail(VAStatus status);

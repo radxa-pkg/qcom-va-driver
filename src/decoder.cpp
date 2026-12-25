@@ -388,9 +388,21 @@ void Decoder::recover_picture(uint64_t token) {
     trace("completed damaged token=%llu status=%#x", (unsigned long long)token,
           unsigned(surface->status));
 }
-void Decoder::pump(int timeout_ms) {
+void Decoder::pump(int timeout_ms, bool check_events) {
     check(failure_ == VA_STATUS_SUCCESS, "decoder session has failed", failure_);
     requeue();
+    auto drain_events = [&]() {
+        for (;;) {
+            v4l2_event event{};
+            if (call(fd_, VIDIOC_DQEVENT, &event) < 0) {
+                check(errno == EAGAIN || errno == ENOENT, "DQEVENT failed");
+                break;
+            }
+            if (event.type == V4L2_EVENT_SOURCE_CHANGE)
+                source_change_ = true;
+        }
+    };
+    bool has_pri = check_events || !capture_on_;
     if (timeout_ms) {
         pollfd p{fd_, POLLIN | POLLPRI | POLLOUT, 0};
         int ret;
@@ -398,16 +410,11 @@ void Decoder::pump(int timeout_ms) {
             ret = poll(&p, 1, timeout_ms);
         } while (ret < 0 && errno == EINTR);
         check(ret >= 0 && !(p.revents & POLLNVAL), "poll Iris failed");
+        if (p.revents & POLLPRI)
+            has_pri = true;
     }
-    for (;;) {
-        v4l2_event event{};
-        if (call(fd_, VIDIOC_DQEVENT, &event) < 0) {
-            check(errno == EAGAIN || errno == ENOENT, "DQEVENT failed");
-            break;
-        }
-        if (event.type == V4L2_EVENT_SOURCE_CHANGE)
-            source_change_ = true;
-    }
+    if (has_pri)
+        drain_events();
     if (source_change_ && !capture_on_) {
         try {
             configure_capture();
@@ -440,7 +447,11 @@ void Decoder::pump(int timeout_ms) {
     for (;;) {
         QueueBuffer q(CAPTURE);
         if (call(fd_, VIDIOC_DQBUF, &q.buffer) < 0) {
-            check(errno == EAGAIN || errno == EPIPE, "DQBUF CAPTURE failed");
+            int err = errno;
+            if (err == EPIPE)
+                drain_events();
+            errno = err;
+            check(err == EAGAIN || err == EPIPE, "DQBUF CAPTURE failed");
             break;
         }
         check(q.buffer.index < capture_.size(), "invalid CAPTURE index");
@@ -488,6 +499,7 @@ void Decoder::pump(int timeout_ms) {
         }
         if (q.buffer.flags & V4L2_BUF_FLAG_LAST) {
             last_ = true;
+            drain_events();
             break;
         }
     }
@@ -563,7 +575,7 @@ void Decoder::submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Su
 void Decoder::refresh() {
     std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
     if (lock.owns_lock() && failure_ == VA_STATUS_SUCCESS)
-        pump(0);
+        pump(0, true);
 }
 void Decoder::finish() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -598,7 +610,7 @@ void Decoder::sync(const std::shared_ptr<Surface> &surface) {
         lock.unlock();
         poll(&p, 1, 10);
         lock.lock();
-        pump(0);
+        pump(0, (p.revents & POLLPRI) != 0);
         check(!last_ || !surface->pending, "surface missing at LAST",
               VA_STATUS_ERROR_DECODING_ERROR);
     }
