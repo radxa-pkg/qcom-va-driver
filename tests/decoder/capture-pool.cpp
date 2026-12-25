@@ -46,4 +46,18 @@ int main() {
     assert(downstream_capture_pool_pref(12, 16, 16) == 32);
     assert(downstream_capture_pool_pref(26, 4, 9) == 26);
     assert(downstream_capture_pool_pref(40, 4, 16) == 32);
+    // H.264 VUI max_dec_frame_buffering helper: Level 5.1 clamp + >= num_ref_frames.
+    VAPictureParameterBufferH264 h264{};
+    h264.picture_width_in_mbs_minus1 = 119; // 1920
+    h264.picture_height_in_mbs_minus1 = 67; // 1088
+    h264.num_ref_frames = 4;
+    assert(irisva::h264_wanted_dpb(h264) == 5);
+    h264.num_ref_frames = 16;
+    assert(irisva::h264_wanted_dpb(h264) == 16);
+    h264.picture_width_in_mbs_minus1 = 239;  // 3840 (4K: Level 5.1 MaxDpbFrames = 5)
+    h264.picture_height_in_mbs_minus1 = 134; // 2160
+    h264.num_ref_frames = 4;
+    assert(irisva::h264_wanted_dpb(h264) == 5);
+    h264.num_ref_frames = 8;
+    assert(irisva::h264_wanted_dpb(h264) == 8);
 }

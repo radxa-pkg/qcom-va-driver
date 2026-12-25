@@ -932,11 +932,15 @@ API(
             c->decoder->submit(bytes, target, dpb_hint);
             c->hevc = std::move(next_state);
         } else {
-            auto next_state = c->h264;
+            bool grow_dpb = c->h264.started && c->picture.has_params &&
+                            h264_wanted_dpb(c->picture.params) > c->h264.max_dpb;
+            auto next_state = grow_dpb ? H264State{} : c->h264;
+            if (grow_dpb)
+                next_state.max_dpb = h264_wanted_dpb(c->picture.params);
             auto bytes = h264_bitstream(c->profile, c->picture, next_state);
-            unsigned dpb_hint =
-                std::min(16u, std::max<unsigned>(c->picture.params.num_ref_frames, 1u) + 1u);
-            c->decoder->submit(bytes, target, dpb_hint);
+            if (grow_dpb)
+                c->decoder->reopen();
+            c->decoder->submit(bytes, target, next_state.max_dpb);
             c->h264 = std::move(next_state);
         }
         // Chromium's cached NativePixmap output does not call vaSyncSurface

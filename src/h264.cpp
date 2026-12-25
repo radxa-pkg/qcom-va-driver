@@ -56,9 +56,10 @@ class Reader {
     size_t position_ = 0;
 
   public:
-    explicit Reader(const std::vector<uint8_t> &bytes) {
+    explicit Reader(const std::vector<uint8_t> &bytes, size_t max_rbsp = SIZE_MAX) {
+        bytes_.reserve(std::min(bytes.size(), max_rbsp));
         unsigned zeros = 0;
-        for (size_t i = 1; i < bytes.size(); ++i) {
+        for (size_t i = 1; i < bytes.size() && bytes_.size() < max_rbsp; ++i) {
             uint8_t v = bytes[i];
             if (zeros == 2 && v == 3) {
                 zeros = 0;
@@ -195,7 +196,7 @@ std::vector<uint8_t> h264_bitstream(VAProfile profile, const Picture &pic, H264S
         bool intra = true;
         for (const auto &slice : pic.slices) {
             check(!slice.bytes.empty(), "invalid H264 slice NAL", VA_STATUS_ERROR_INVALID_BUFFER);
-            Reader r(slice.bytes);
+            Reader r(slice.bytes, 16);
             r.ue();
             intra &= r.ue() % 5 == 2;
         }
@@ -223,47 +224,116 @@ std::vector<uint8_t> h264_bitstream(VAProfile profile, const Picture &pic, H264S
                            : profile == VAProfileH264Main ? 77
                                                           : 66;
     std::vector<uint8_t> out;
-    Bits sps;
-    sps.bits(profile_idc, 8);
-    sps.bits(profile_idc == 66 ? 0xc0 : 0, 8);
-    sps.bits(51, 8); // A conservative decoding level, independent of absent original level_idc.
-    sps.ue(0);
-    if (profile_idc >= 100) {
-        sps.ue(1);
-        sps.ue(0);
-        sps.ue(0);
-        sps.bit(0);
-        sps.bit(0);
+    size_t total_slice_bytes = 256;
+    for (const auto &slice : pic.slices)
+        total_slice_bytes += slice.bytes.size() + 8;
+    out.reserve(total_slice_bytes);
+
+    // Clamp max_dec_frame_buffering to Level 5.1 MaxDpbFrames (MaxDpbMbs=184320)
+    // while never dropping below num_ref_frames, and keep max_dpb monotonically
+    // non-decreasing within a session so mid-stream ref reductions do not shrink
+    // DPB or trigger unnecessary SOURCE_CHANGE events.
+    unsigned max_dpb = std::max(state.max_dpb, h264_wanted_dpb(p));
+
+    bool sps_same = false;
+    if (state.has_sps && state.sps_profile == profile && state.max_dpb == max_dpb) {
+        const auto &op = state.sps_params;
+        const auto &os = op.seq_fields.bits;
+        sps_same =
+            os.log2_max_frame_num_minus4 == s.log2_max_frame_num_minus4 &&
+            os.pic_order_cnt_type == s.pic_order_cnt_type &&
+            os.log2_max_pic_order_cnt_lsb_minus4 == s.log2_max_pic_order_cnt_lsb_minus4 &&
+            op.num_ref_frames == p.num_ref_frames &&
+            os.gaps_in_frame_num_value_allowed_flag == s.gaps_in_frame_num_value_allowed_flag &&
+            op.picture_width_in_mbs_minus1 == p.picture_width_in_mbs_minus1 &&
+            op.picture_height_in_mbs_minus1 == p.picture_height_in_mbs_minus1 &&
+            os.frame_mbs_only_flag == s.frame_mbs_only_flag &&
+            os.mb_adaptive_frame_field_flag == s.mb_adaptive_frame_field_flag &&
+            os.direct_8x8_inference_flag == s.direct_8x8_inference_flag;
     }
-    sps.ue(s.log2_max_frame_num_minus4);
-    sps.ue(rewrite ? 0 : s.pic_order_cnt_type);
-    if (rewrite || !s.pic_order_cnt_type)
-        sps.ue(rewrite ? 12 : s.log2_max_pic_order_cnt_lsb_minus4);
-    sps.ue(p.num_ref_frames);
-    sps.bit(s.gaps_in_frame_num_value_allowed_flag);
-    sps.ue(p.picture_width_in_mbs_minus1);
-    // VA height is expressed in frame macroblocks, SPS in map units.
-    sps.ue((p.picture_height_in_mbs_minus1 + 1) / (2 - s.frame_mbs_only_flag) - 1);
-    sps.bit(s.frame_mbs_only_flag);
-    if (!s.frame_mbs_only_flag)
-        sps.bit(s.mb_adaptive_frame_field_flag);
-    sps.bit(s.direct_8x8_inference_flag);
-    sps.bit(0); // VA owns presentation cropping; coded pixels are retained.
-    sps.bit(0); // VUI is absent from VA parameters; use the standard inferred DPB limit.
-    std::vector<uint8_t> new_sps;
-    sps.nal(new_sps, 0x67);
-    if (new_sps != state.sps) {
-        trace("H264 SPS profile=%u original-poc=%u rewritten-poc=%u", profile_idc,
-              s.pic_order_cnt_type, rewrite ? 0 : s.pic_order_cnt_type);
-        out.insert(out.end(), new_sps.begin(), new_sps.end());
-        state.sps = new_sps;
+    if (!sps_same) {
+        Bits sps;
+        sps.bits(profile_idc, 8);
+        sps.bits(profile_idc == 66 ? 0xc0 : 0, 8);
+        sps.bits(51, 8); // A conservative decoding level, independent of absent original level_idc.
+        sps.ue(0);
+        if (profile_idc >= 100) {
+            sps.ue(1);
+            sps.ue(0);
+            sps.ue(0);
+            sps.bit(0);
+            sps.bit(0);
+        }
+        sps.ue(s.log2_max_frame_num_minus4);
+        sps.ue(rewrite ? 0 : s.pic_order_cnt_type);
+        if (rewrite || !s.pic_order_cnt_type)
+            sps.ue(rewrite ? 12 : s.log2_max_pic_order_cnt_lsb_minus4);
+        sps.ue(p.num_ref_frames);
+        sps.bit(s.gaps_in_frame_num_value_allowed_flag);
+        sps.ue(p.picture_width_in_mbs_minus1);
+        // VA height is expressed in frame macroblocks, SPS in map units.
+        sps.ue((p.picture_height_in_mbs_minus1 + 1) / (2 - s.frame_mbs_only_flag) - 1);
+        sps.bit(s.frame_mbs_only_flag);
+        if (!s.frame_mbs_only_flag)
+            sps.bit(s.mb_adaptive_frame_field_flag);
+        sps.bit(s.direct_8x8_inference_flag);
+        sps.bit(0); // VA owns presentation cropping; coded pixels are retained.
+        // Emit minimal VUI bitstream_restriction so stateful firmware sizes DPB from
+        // actual num_ref_frames rather than Level 5.1 worst-case (16+2=18 frames).
+        sps.bit(1);      // vui_parameters_present_flag
+        sps.bit(0);      // aspect_ratio_info_present_flag
+        sps.bit(0);      // overscan_info_present_flag
+        sps.bit(0);      // video_signal_type_present_flag
+        sps.bit(0);      // chroma_loc_info_present_flag
+        sps.bit(0);      // timing_info_present_flag
+        sps.bit(0);      // nal_hrd_parameters_present_flag
+        sps.bit(0);      // vcl_hrd_parameters_present_flag
+        sps.bit(0);      // pic_struct_present_flag
+        sps.bit(1);      // bitstream_restriction_flag
+        sps.bit(1);      // motion_vectors_over_pic_boundaries_flag
+        sps.ue(0);       // max_bytes_per_pic_denom
+        sps.ue(0);       // max_bits_per_mb_denom
+        sps.ue(15);      // log2_max_mv_length_horizontal (spec range 0..15)
+        sps.ue(15);      // log2_max_mv_length_vertical (spec range 0..15)
+        sps.ue(max_dpb); // max_num_reorder_frames
+        sps.ue(max_dpb); // max_dec_frame_buffering
+        auto new_sps = std::make_shared<std::vector<uint8_t>>();
+        sps.nal(*new_sps, 0x67);
+        if (!state.sps || *new_sps != *state.sps) {
+            trace("H264 SPS profile=%u original-poc=%u rewritten-poc=%u max-dpb=%u", profile_idc,
+                  s.pic_order_cnt_type, rewrite ? 0 : s.pic_order_cnt_type, max_dpb);
+            out.insert(out.end(), new_sps->begin(), new_sps->end());
+            state.sps = std::move(new_sps);
+        }
+        state.has_sps = true;
+        state.max_dpb = max_dpb;
+        state.sps_profile = profile;
+        state.sps_params = p;
     }
 
-    std::map<unsigned, std::pair<int, int>> pps_defaults;
+    struct PpsDefault {
+        unsigned id;
+        int l0, l1;
+    };
+    std::array<PpsDefault, 8> pps_buf{};
+    unsigned pps_count = 0;
+    std::map<unsigned, std::pair<int, int>> pps_overflow;
+    auto get_pps_slot = [&](unsigned id) -> std::pair<int *, int *> {
+        for (unsigned i = 0; i < pps_count; ++i)
+            if (pps_buf[i].id == id)
+                return {&pps_buf[i].l0, &pps_buf[i].l1};
+        if (pps_count < pps_buf.size()) {
+            pps_buf[pps_count] = {id, -1, -1};
+            auto &e = pps_buf[pps_count++];
+            return {&e.l0, &e.l1};
+        }
+        auto [it, _] = pps_overflow.try_emplace(id, -1, -1);
+        return {&it->second.first, &it->second.second};
+    };
     for (const auto &slice : pic.slices) {
         check(!slice.bytes.empty() && ((slice.bytes[0] & 31) == 1 || (slice.bytes[0] & 31) == 5),
               "invalid H264 slice NAL", VA_STATUS_ERROR_INVALID_BUFFER);
-        Reader r(slice.bytes);
+        Reader r(slice.bytes, 64);
         r.ue();
         unsigned raw_type = r.ue();
         unsigned id = r.ue();
@@ -271,8 +341,7 @@ std::vector<uint8_t> h264_bitstream(VAProfile profile, const Picture &pic, H264S
         unsigned type = raw_type % 5;
         check(type <= 2, "H264 SP/SI switching slices unsupported", VA_STATUS_ERROR_UNIMPLEMENTED);
         check(id <= 255, "invalid H264 PPS ID");
-        auto [it, inserted] = pps_defaults.try_emplace(id, -1, -1);
-        (void)inserted;
+        auto [l0_ptr, l1_ptr] = get_pps_slot(id);
         if (type == 2 || type == 4)
             continue; // I/SI provides no reference defaults.
         r.bits(s.log2_max_frame_num_minus4 + 4);
@@ -304,19 +373,19 @@ std::vector<uint8_t> h264_bitstream(VAProfile profile, const Picture &pic, H264S
                   "inconsistent H264 PPS reference defaults", VA_STATUS_ERROR_INVALID_BUFFER);
             previous = count;
         };
-        merge(it->second.first, slice.params.num_ref_idx_l0_active_minus1);
+        merge(*l0_ptr, slice.params.num_ref_idx_l0_active_minus1);
         if (type == 1)
-            merge(it->second.second, slice.params.num_ref_idx_l1_active_minus1);
+            merge(*l1_ptr, slice.params.num_ref_idx_l1_active_minus1);
     }
-    for (const auto &[id, counts] : pps_defaults) {
+    auto emit_pps = [&](unsigned id, int l0, int l1) {
         Bits pps;
         pps.ue(id);
         pps.ue(0);
         pps.bit(f.entropy_coding_mode_flag);
         pps.bit(rewrite || f.pic_order_present_flag);
         pps.ue(0);
-        pps.ue(std::max(0, counts.first));
-        pps.ue(std::max(0, counts.second));
+        pps.ue(std::max(0, l0));
+        pps.ue(std::max(0, l1));
         pps.bit(f.weighted_pred_flag);
         pps.bits(f.weighted_bipred_idc, 2);
         pps.se(p.pic_init_qp_minus26);
@@ -337,13 +406,18 @@ std::vector<uint8_t> h264_bitstream(VAProfile profile, const Picture &pic, H264S
             }
             pps.se(p.second_chroma_qp_index_offset);
         }
-        std::vector<uint8_t> new_pps;
-        pps.nal(new_pps, 0x68);
-        if (new_pps != state.pps[id]) {
-            out.insert(out.end(), new_pps.begin(), new_pps.end());
-            state.pps[id] = new_pps;
+        auto new_pps = std::make_shared<std::vector<uint8_t>>();
+        pps.nal(*new_pps, 0x68);
+        auto &slot = state.pps[id];
+        if (!slot || *new_pps != *slot) {
+            out.insert(out.end(), new_pps->begin(), new_pps->end());
+            slot = std::move(new_pps);
         }
-    }
+    };
+    for (unsigned i = 0; i < pps_count; ++i)
+        emit_pps(pps_buf[i].id, pps_buf[i].l0, pps_buf[i].l1);
+    for (const auto &[id, counts] : pps_overflow)
+        emit_pps(id, counts.first, counts.second);
     for (const auto &slice : pic.slices) {
         if (rewrite) {
             rewrite_poc(slice, p, out);
