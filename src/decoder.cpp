@@ -77,8 +77,9 @@ std::string find_device(bool &av1) {
             continue;
         v4l2_capability cap{};
         bool match = false, has_av1 = false;
+        const char *drv = reinterpret_cast<char *>(cap.driver);
         if (!call(fd, VIDIOC_QUERYCAP, &cap) &&
-            !strcmp(reinterpret_cast<char *>(cap.driver), "iris_driver")) {
+            (!strcmp(drv, "iris_driver") || !strcmp(drv, "msm_vidc_driver"))) {
             unsigned caps =
                 cap.capabilities & V4L2_CAP_DEVICE_CAPS ? cap.device_caps : cap.capabilities;
             if (caps & V4L2_CAP_VIDEO_M2M_MPLANE) {
