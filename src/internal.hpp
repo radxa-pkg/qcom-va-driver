@@ -164,8 +164,11 @@ struct HevcPicture {
 struct HevcState {
     bool started = false;
     bool no_rasl_output = false;
-    std::vector<uint8_t> vps, sps;
-    std::map<unsigned, std::vector<uint8_t>> pps;
+    bool has_sps = false;
+    VAProfile sps_profile = VAProfileNone;
+    VAPictureParameterBufferHEVC sps_params{};
+    std::shared_ptr<const std::vector<uint8_t>> vps, sps;
+    std::array<std::shared_ptr<const std::vector<uint8_t>>, 64> pps;
 };
 inline bool is_hevc(VAProfile p) {
     return p == VAProfileHEVCMain || p == VAProfileHEVCMain10;
