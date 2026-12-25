@@ -36,8 +36,10 @@ void set_frame_interval(int fd, unsigned fps_num, unsigned fps_den, bool capture
             break;
         v4l2_streamparm parm{};
         parm.type = type;
-        parm.parm.output.timeperframe.numerator = fps_den;
-        parm.parm.output.timeperframe.denominator = fps_num;
+        auto &tpf =
+            type == CAPTURE ? parm.parm.capture.timeperframe : parm.parm.output.timeperframe;
+        tpf.numerator = fps_den;
+        tpf.denominator = fps_num;
         checked(fd, VIDIOC_S_PARM, &parm, "encoder S_PARM");
     }
 }
@@ -232,8 +234,9 @@ std::string find_encoder_device() {
             continue;
         v4l2_capability cap{};
         bool match = false;
+        const char *drv = reinterpret_cast<char *>(cap.driver);
         if (!call(fd, VIDIOC_QUERYCAP, &cap) &&
-            !strcmp(reinterpret_cast<char *>(cap.driver), "iris_driver") &&
+            (!strcmp(drv, "iris_driver") || !strcmp(drv, "msm_vidc_driver")) &&
             (cap.device_caps & V4L2_CAP_VIDEO_M2M_MPLANE)) {
             v4l2_fmtdesc fmt{};
             fmt.type = CAPTURE;
@@ -662,6 +665,12 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
             e.capture_interval = desc.flags & V4L2_FMT_FLAG_ENC_CAP_FRAME_INTERVAL;
         ++desc.index;
     }
+    // Downstream msm_vidc_driver uses OUTPUT S_PARM for operating rate and
+    // CAPTURE S_PARM for frame rate, without advertising ENC_CAP_FRAME_INTERVAL.
+    v4l2_capability cap{};
+    if (!call(e.fd, VIDIOC_QUERYCAP, &cap) &&
+        !strcmp(reinterpret_cast<char *>(cap.driver), "msm_vidc_driver"))
+        e.capture_interval = true;
     fmt = {};
     fmt.type = OUTPUT;
     fmt.fmt.pix_mp.width = width;
