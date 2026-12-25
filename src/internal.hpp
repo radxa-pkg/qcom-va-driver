@@ -354,6 +354,7 @@ struct Context {
     unsigned decode_fourcc = VA_FOURCC_NV12;
     VAEntrypoint entrypoint = VAEntrypointVLD;
     unsigned width, height;
+    std::mutex submit_mutex;
     std::shared_ptr<Decoder> decoder;
     std::shared_ptr<Encoder> encoder;
     std::unique_ptr<Vpp> vpp;
