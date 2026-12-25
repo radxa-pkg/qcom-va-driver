@@ -42,6 +42,20 @@ struct QueueBuffer {
 bool expired(std::chrono::steady_clock::time_point start) {
     return std::chrono::steady_clock::now() - start > std::chrono::seconds(5);
 }
+bool parse_env_u32(const char *name, unsigned &out) {
+    const char *env = std::getenv(name);
+    if (!env || !*env)
+        return false;
+    errno = 0;
+    char *end = nullptr;
+    unsigned long v = std::strtoul(env, &end, 10);
+    if (errno || end == env || *end != '\0' || v > 64ul) {
+        std::fprintf(stderr, "iris-vaapi: ignoring invalid %s=%s\n", name, env);
+        return false;
+    }
+    out = static_cast<unsigned>(v);
+    return true;
+}
 } // namespace
 Memory::~Memory() {
     // Release device imports while their backing storage is still alive.
@@ -111,6 +125,30 @@ Decoder::Decoder(const std::string &device, unsigned width, unsigned height, uns
     fd_ = open(device.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     check(fd_ >= 0, "open Iris decoder");
     try {
+        v4l2_capability cap{};
+        if (!call(fd_, VIDIOC_QUERYCAP, &cap) &&
+            !strcmp(reinterpret_cast<char *>(cap.driver), "msm_vidc_driver")) {
+            downstream_vidc_ = true;
+            // Downstream msm_vidc_driver caps VB2_MAX_FRAME at 32 and shares a
+            // 3.5 GiB pixel IOVA bank across all sessions; avoid forcing a 32-
+            // buffer floor per stream so multi-stream (e.g. 32ch) fits in IOVA.
+            unsigned min_pool = 12u;
+            unsigned env_min = 0;
+            if (parse_env_u32("IRIS_VAAPI_CAPTURE_POOL_MIN", env_min)) {
+                if (env_min >= 4u && env_min <= 32u)
+                    min_pool = env_min;
+                else
+                    std::fprintf(
+                        stderr, "iris-vaapi: IRIS_VAAPI_CAPTURE_POOL_MIN=%u out of range [4..32]\n",
+                        env_min);
+            }
+            if (surfaces > 32u)
+                std::fprintf(stderr,
+                             "iris-vaapi: client requested %u surfaces, exceeds downstream "
+                             "32-buffer VB2 limit\n",
+                             surfaces);
+            preferred_pool_size_ = std::min(32u, std::max(min_pool, surfaces + 2u));
+        }
         v4l2_event_subscription sub{};
         sub.type = V4L2_EVENT_SOURCE_CHANGE;
         checked(fd_, VIDIOC_SUBSCRIBE_EVENT, &sub, "SUBSCRIBE SOURCE_CHANGE");
@@ -221,10 +259,30 @@ void Decoder::configure_capture() {
     // VA clients can retain output in reference/reorder/renderer queues. Treat
     // their pool sizes as hints: at 8K, blindly reserving 32+ buffers can exhaust
     // Iris's IOVA space before STREAMON allocates the internal buffers.
-    unsigned count = capture_pool_size(preferred_pool_size_, minimum.value,
-                                       fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
-    trace("CAPTURE pool preferred=%u target=%u firmware-min=%d bytes-per-buffer=%u",
-          preferred_pool_size_, count, minimum.value, fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
+    unsigned effective_pref = preferred_pool_size_;
+    if (downstream_vidc_)
+        effective_pref = downstream_capture_pool_pref(
+            preferred_pool_size_, static_cast<unsigned>(minimum.value), dpb_hint_);
+    unsigned count =
+        capture_pool_size(effective_pref, minimum.value, fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
+    if (downstream_vidc_) {
+        unsigned max_pool = 32u;
+        unsigned env_max = 0;
+        unsigned min_allowed = std::min(32u, static_cast<unsigned>(minimum.value) + 4u);
+        if (parse_env_u32("IRIS_VAAPI_CAPTURE_POOL_MAX", env_max)) {
+            if (env_max < min_allowed || env_max > 32u) {
+                std::fprintf(
+                    stderr,
+                    "iris-vaapi: ignoring IRIS_VAAPI_CAPTURE_POOL_MAX=%u (valid [%u..32])\n",
+                    env_max, min_allowed);
+            } else {
+                max_pool = env_max;
+            }
+        }
+        count = std::min(count, max_pool);
+    }
+    trace("CAPTURE pool preferred=%u target=%u firmware-min=%d bytes-per-buffer=%u", effective_pref,
+          count, minimum.value, fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
     allocate(CAPTURE, count, capture_);
     check(capture_.size() >= count,
           "CAPTURE pool too small; apply the Iris gen2 capture-pool kernel patch",
@@ -390,14 +448,25 @@ void Decoder::pump(int timeout_ms) {
     check(!source_change_, "in-context dynamic resolution change not yet implemented",
           VA_STATUS_ERROR_UNIMPLEMENTED);
 }
-void Decoder::submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Surface> &surface) {
+void Decoder::submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Surface> &surface,
+                     unsigned dpb_hint) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!capture_on_ && dpb_hint)
+        dpb_hint_ = std::max(dpb_hint_, dpb_hint);
     // VLC allocates its renderer pool before creating the FFmpeg context,
     // which can pass zero render targets to VA. Preserve the allocation hint
     // on each surface as a preference, subject to the CAPTURE memory budget.
-    if (!capture_on_)
+    if (!capture_on_) {
+        unsigned cap_limit = downstream_vidc_ ? 32u : 64u;
+        unsigned extra = downstream_vidc_ ? 2u : 4u;
+        if (downstream_vidc_ && surface->allocation_count > cap_limit)
+            std::fprintf(
+                stderr,
+                "iris-vaapi: client surface pool %u exceeds downstream 32-buffer VB2 limit\n",
+                surface->allocation_count);
         preferred_pool_size_ =
-            std::min(64u, std::max(preferred_pool_size_, surface->allocation_count + 4));
+            std::min(cap_limit, std::max(preferred_pool_size_, surface->allocation_count + extra));
+    }
     pump(0);
     auto start = std::chrono::steady_clock::now();
     std::shared_ptr<Memory> slot;

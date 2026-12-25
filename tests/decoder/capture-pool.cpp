@@ -4,6 +4,7 @@
 
 int main() {
     using irisva::capture_pool_size;
+    using irisva::downstream_capture_pool_pref;
     constexpr size_t mib = 1024 * 1024;
     // Small frames preserve renderer hints; large frames are byte-budgeted.
     assert(capture_pool_size(32, 6, 1920 * 1088 * 3 / 2) == 32);
@@ -35,4 +36,14 @@ int main() {
         assert(false);
     } catch (const irisva::Error &) {
     }
+    // Downstream pool sizing: keep low-ref 32ch streams (dpb <= 5) at 12
+    // buffers, while scaling up to 2*dpb+2 (capped at 32) for high-ref streams
+    // so FIFO client surface pools do not starve even when surfaces==0.
+    assert(downstream_capture_pool_pref(12, 7, 5) == 12);
+    assert(downstream_capture_pool_pref(12, 4, 5) == 12);
+    assert(downstream_capture_pool_pref(12, 11, 9) == 20);
+    assert(downstream_capture_pool_pref(12, 4, 16) == 32);
+    assert(downstream_capture_pool_pref(12, 16, 16) == 32);
+    assert(downstream_capture_pool_pref(26, 4, 9) == 26);
+    assert(downstream_capture_pool_pref(40, 4, 16) == 32);
 }
