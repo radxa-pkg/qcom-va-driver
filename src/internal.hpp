@@ -134,10 +134,21 @@ struct Picture {
     std::vector<VASliceParameterBufferH264> pending_slices;
     std::vector<Slice> slices;
 };
+inline unsigned h264_wanted_dpb(const VAPictureParameterBufferH264 &p) {
+    unsigned pic_mbs = (unsigned(p.picture_width_in_mbs_minus1) + 1u) *
+                       (unsigned(p.picture_height_in_mbs_minus1) + 1u);
+    unsigned level_max_dpb = std::min(16u, std::max(1u, 184320u / std::max(1u, pic_mbs)));
+    unsigned wanted_dpb = std::min(level_max_dpb, std::max<unsigned>(p.num_ref_frames, 1u) + 1u);
+    return std::min(16u, std::max<unsigned>(wanted_dpb, p.num_ref_frames));
+}
 struct H264State {
     bool started = false;
-    std::vector<uint8_t> sps;
-    std::map<unsigned, std::vector<uint8_t>> pps;
+    bool has_sps = false;
+    VAProfile sps_profile = VAProfileNone;
+    unsigned max_dpb = 0;
+    VAPictureParameterBufferH264 sps_params{};
+    std::shared_ptr<const std::vector<uint8_t>> sps;
+    std::array<std::shared_ptr<const std::vector<uint8_t>>, 256> pps;
 };
 struct HevcSlice {
     VASliceParameterBufferHEVC params{};
@@ -153,8 +164,11 @@ struct HevcPicture {
 struct HevcState {
     bool started = false;
     bool no_rasl_output = false;
-    std::vector<uint8_t> vps, sps;
-    std::map<unsigned, std::vector<uint8_t>> pps;
+    bool has_sps = false;
+    VAProfile sps_profile = VAProfileNone;
+    VAPictureParameterBufferHEVC sps_params{};
+    std::shared_ptr<const std::vector<uint8_t>> vps, sps;
+    std::array<std::shared_ptr<const std::vector<uint8_t>>, 64> pps;
 };
 inline bool is_hevc(VAProfile p) {
     return p == VAProfileHEVCMain || p == VAProfileHEVCMain10;
@@ -204,6 +218,13 @@ std::vector<uint8_t> h264_bitstream(VAProfile profile, const Picture &picture, H
 std::vector<uint8_t> hevc_bitstream(VAProfile profile, const HevcPicture &picture,
                                     HevcState &state);
 
+inline unsigned downstream_capture_pool_pref(unsigned preferred, unsigned fw_min,
+                                             unsigned dpb_hint) {
+    unsigned min_headroom = std::min(32u, fw_min + 4u);
+    if (dpb_hint)
+        min_headroom = std::max(min_headroom, std::min(32u, dpb_hint * 2u + 2u));
+    return std::min(32u, std::max(preferred, min_headroom));
+}
 inline unsigned capture_pool_size(unsigned preferred, unsigned minimum, size_t buffer_size) {
     check(minimum && minimum <= 64 && buffer_size, "invalid CAPTURE requirements");
     // Leave room in Iris's DMA address space for internal/reference buffers.
@@ -215,21 +236,25 @@ inline unsigned capture_pool_size(unsigned preferred, unsigned minimum, size_t b
     return std::min(std::max(preferred, minimum), limit);
 }
 class Decoder {
+    std::string device_;
+    VAProfile profile_;
     int fd_ = -1;
     int render_fd_; // Borrowed from the VA display, which outlives the decoder.
     FILE *dump_ = nullptr;
     std::mutex mutex_;
     bool output_on_ = false, capture_on_ = false;
     bool source_change_ = false, last_ = false;
-    unsigned width_, height_, preferred_pool_size_, fourcc_;
+    bool downstream_vidc_ = false;
+    unsigned width_, height_, preferred_pool_size_, dpb_hint_ = 0, fourcc_;
     VAStatus failure_ = VA_STATUS_SUCCESS;
     uint64_t next_token_ = 1;
     std::vector<std::shared_ptr<Memory>> output_, capture_;
     std::map<uint64_t, std::shared_ptr<Surface>> pending_;
     SurfaceCopier copier_;
+    void open_session();
     void allocate(unsigned type, unsigned count, std::vector<std::shared_ptr<Memory>> &pool);
     void configure_capture();
-    void pump(int timeout_ms);
+    void pump(int timeout_ms, bool check_events = false);
     void requeue();
     void recover_picture(uint64_t token);
     void fail(VAStatus status);
@@ -238,7 +263,9 @@ class Decoder {
     Decoder(const std::string &device, unsigned width, unsigned height, unsigned surfaces,
             VAProfile profile, unsigned rt_format, int render_fd);
     ~Decoder();
-    void submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Surface> &surface);
+    void reopen();
+    void submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Surface> &surface,
+                unsigned dpb_hint = 0);
     void sync(const std::shared_ptr<Surface> &surface);
     void finish();
     void refresh();
@@ -327,6 +354,7 @@ struct Context {
     unsigned decode_fourcc = VA_FOURCC_NV12;
     VAEntrypoint entrypoint = VAEntrypointVLD;
     unsigned width, height;
+    std::mutex submit_mutex;
     std::shared_ptr<Decoder> decoder;
     std::shared_ptr<Encoder> encoder;
     std::unique_ptr<Vpp> vpp;

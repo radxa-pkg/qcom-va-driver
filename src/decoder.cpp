@@ -42,6 +42,20 @@ struct QueueBuffer {
 bool expired(std::chrono::steady_clock::time_point start) {
     return std::chrono::steady_clock::now() - start > std::chrono::seconds(5);
 }
+bool parse_env_u32(const char *name, unsigned &out) {
+    const char *env = std::getenv(name);
+    if (!env || !*env)
+        return false;
+    errno = 0;
+    char *end = nullptr;
+    unsigned long v = std::strtoul(env, &end, 10);
+    if (errno || end == env || *end != '\0' || v > 64ul) {
+        std::fprintf(stderr, "iris-vaapi: ignoring invalid %s=%s\n", name, env);
+        return false;
+    }
+    out = static_cast<unsigned>(v);
+    return true;
+}
 } // namespace
 Memory::~Memory() {
     // Release device imports while their backing storage is still alive.
@@ -77,8 +91,9 @@ std::string find_device(bool &av1) {
             continue;
         v4l2_capability cap{};
         bool match = false, has_av1 = false;
+        const char *drv = reinterpret_cast<char *>(cap.driver);
         if (!call(fd, VIDIOC_QUERYCAP, &cap) &&
-            !strcmp(reinterpret_cast<char *>(cap.driver), "iris_driver")) {
+            (!strcmp(drv, "iris_driver") || !strcmp(drv, "msm_vidc_driver"))) {
             unsigned caps =
                 cap.capabilities & V4L2_CAP_DEVICE_CAPS ? cap.device_caps : cap.capabilities;
             if (caps & V4L2_CAP_VIDEO_M2M_MPLANE) {
@@ -101,26 +116,25 @@ std::string find_device(bool &av1) {
     }
     throw Error(VA_STATUS_ERROR_OPERATION_FAILED, "no Iris stateful H264 decoder found");
 }
-Decoder::Decoder(const std::string &device, unsigned width, unsigned height, unsigned surfaces,
-                 VAProfile profile, unsigned rt_format, int render_fd)
-    : render_fd_(render_fd), width_(width), height_(height),
-      preferred_pool_size_(std::min(64u, std::max(32u, surfaces + 4))),
-      fourcc_(rt_format == VA_RT_FORMAT_YUV420_10 ? VA_FOURCC_P010 : VA_FOURCC_NV12),
-      copier_(render_fd) {
-    fd_ = open(device.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+void Decoder::open_session() {
+    fd_ = open(device_.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     check(fd_ >= 0, "open Iris decoder");
     try {
+        v4l2_capability cap{};
+        if (!call(fd_, VIDIOC_QUERYCAP, &cap) &&
+            !strcmp(reinterpret_cast<char *>(cap.driver), "msm_vidc_driver"))
+            downstream_vidc_ = true;
         v4l2_event_subscription sub{};
         sub.type = V4L2_EVENT_SOURCE_CHANGE;
         checked(fd_, VIDIOC_SUBSCRIBE_EVENT, &sub, "SUBSCRIBE SOURCE_CHANGE");
         v4l2_format fmt{};
         fmt.type = OUTPUT;
-        fmt.fmt.pix_mp.width = width;
-        fmt.fmt.pix_mp.height = height;
-        fmt.fmt.pix_mp.pixelformat = is_av1(profile)    ? V4L2_PIX_FMT_AV1
-                                     : is_vp9(profile)  ? V4L2_PIX_FMT_VP9
-                                     : is_hevc(profile) ? V4L2_PIX_FMT_HEVC
-                                                        : V4L2_PIX_FMT_H264;
+        fmt.fmt.pix_mp.width = width_;
+        fmt.fmt.pix_mp.height = height_;
+        fmt.fmt.pix_mp.pixelformat = is_av1(profile_)    ? V4L2_PIX_FMT_AV1
+                                     : is_vp9(profile_)  ? V4L2_PIX_FMT_VP9
+                                     : is_hevc(profile_) ? V4L2_PIX_FMT_HEVC
+                                                         : V4L2_PIX_FMT_H264;
         unsigned codec = fmt.fmt.pix_mp.pixelformat;
         fmt.fmt.pix_mp.num_planes = 1;
         checked(fd_, VIDIOC_S_FMT, &fmt, "S_FMT OUTPUT");
@@ -137,13 +151,84 @@ Decoder::Decoder(const std::string &device, unsigned width, unsigned height, uns
         unsigned type = OUTPUT;
         checked(fd_, VIDIOC_STREAMON, &type, "STREAMON OUTPUT");
         output_on_ = true;
-        if (const char *path = std::getenv("IRIS_VAAPI_DUMP"))
-            dump_ = fopen(path, "wb");
-        trace("Iris session %s %ux%u output-buffers=%zu", device.c_str(), width, height,
+        trace("Iris session %s %ux%u output-buffers=%zu", device_.c_str(), width_, height_,
               output_.size());
     } catch (...) {
+        output_.clear();
+        output_on_ = false;
         close(fd_);
         fd_ = -1;
+        throw;
+    }
+}
+Decoder::Decoder(const std::string &device, unsigned width, unsigned height, unsigned surfaces,
+                 VAProfile profile, unsigned rt_format, int render_fd)
+    : device_(device), profile_(profile), render_fd_(render_fd), width_(width), height_(height),
+      preferred_pool_size_(std::min(64u, std::max(32u, surfaces + 4))),
+      fourcc_(rt_format == VA_RT_FORMAT_YUV420_10 ? VA_FOURCC_P010 : VA_FOURCC_NV12),
+      copier_(render_fd) {
+    open_session();
+    if (downstream_vidc_) {
+        // Downstream msm_vidc_driver caps VB2_MAX_FRAME at 32 and shares a
+        // 3.5 GiB pixel IOVA bank across all sessions; avoid forcing a 32-
+        // buffer floor per stream so multi-stream (e.g. 32ch) fits in IOVA.
+        unsigned min_pool = 12u;
+        unsigned env_min = 0;
+        if (parse_env_u32("IRIS_VAAPI_CAPTURE_POOL_MIN", env_min)) {
+            if (env_min >= 4u && env_min <= 32u)
+                min_pool = env_min;
+            else
+                std::fprintf(stderr,
+                             "iris-vaapi: IRIS_VAAPI_CAPTURE_POOL_MIN=%u out of range [4..32]\n",
+                             env_min);
+        }
+        if (surfaces > 32u)
+            std::fprintf(stderr,
+                         "iris-vaapi: client requested %u surfaces, exceeds downstream 32-buffer "
+                         "VB2 limit\n",
+                         surfaces);
+        preferred_pool_size_ = std::min(32u, std::max(min_pool, surfaces + 2u));
+    }
+    if (const char *path = std::getenv("IRIS_VAAPI_DUMP"))
+        dump_ = fopen(path, "wb");
+}
+void Decoder::reopen() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (failure_ == VA_STATUS_SUCCESS) {
+        try {
+            auto start = std::chrono::steady_clock::now();
+            while (!pending_.empty()) {
+                check(!expired(start), "pending pictures before decoder reopen",
+                      VA_STATUS_ERROR_TIMEDOUT);
+                pump(20);
+            }
+        } catch (const Error &e) {
+            trace("reopen: abandoning %zu pending pictures: %s", pending_.size(), e.what());
+            fail(e.status);
+        }
+    }
+    if (fd_ >= 0) {
+        unsigned type = OUTPUT;
+        if (output_on_)
+            call(fd_, VIDIOC_STREAMOFF, &type);
+        type = CAPTURE;
+        if (capture_on_)
+            call(fd_, VIDIOC_STREAMOFF, &type);
+        close(fd_);
+        fd_ = -1;
+    }
+    output_on_ = capture_on_ = source_change_ = last_ = false;
+    failure_ = VA_STATUS_SUCCESS;
+    dpb_hint_ = 0;
+    capture_.clear();
+    output_.clear();
+    try {
+        open_session();
+    } catch (const Error &e) {
+        fail(e.status);
+        throw;
+    } catch (...) {
+        fail(VA_STATUS_ERROR_OPERATION_FAILED);
         throw;
     }
 }
@@ -220,10 +305,30 @@ void Decoder::configure_capture() {
     // VA clients can retain output in reference/reorder/renderer queues. Treat
     // their pool sizes as hints: at 8K, blindly reserving 32+ buffers can exhaust
     // Iris's IOVA space before STREAMON allocates the internal buffers.
-    unsigned count = capture_pool_size(preferred_pool_size_, minimum.value,
-                                       fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
-    trace("CAPTURE pool preferred=%u target=%u firmware-min=%d bytes-per-buffer=%u",
-          preferred_pool_size_, count, minimum.value, fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
+    unsigned effective_pref = preferred_pool_size_;
+    if (downstream_vidc_)
+        effective_pref = downstream_capture_pool_pref(
+            preferred_pool_size_, static_cast<unsigned>(minimum.value), dpb_hint_);
+    unsigned count =
+        capture_pool_size(effective_pref, minimum.value, fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
+    if (downstream_vidc_) {
+        unsigned max_pool = 32u;
+        unsigned env_max = 0;
+        unsigned min_allowed = std::min(32u, static_cast<unsigned>(minimum.value) + 4u);
+        if (parse_env_u32("IRIS_VAAPI_CAPTURE_POOL_MAX", env_max)) {
+            if (env_max < min_allowed || env_max > 32u) {
+                std::fprintf(
+                    stderr,
+                    "iris-vaapi: ignoring IRIS_VAAPI_CAPTURE_POOL_MAX=%u (valid [%u..32])\n",
+                    env_max, min_allowed);
+            } else {
+                max_pool = env_max;
+            }
+        }
+        count = std::min(count, max_pool);
+    }
+    trace("CAPTURE pool preferred=%u target=%u firmware-min=%d bytes-per-buffer=%u", effective_pref,
+          count, minimum.value, fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
     allocate(CAPTURE, count, capture_);
     check(capture_.size() >= count,
           "CAPTURE pool too small; apply the Iris gen2 capture-pool kernel patch",
@@ -283,9 +388,21 @@ void Decoder::recover_picture(uint64_t token) {
     trace("completed damaged token=%llu status=%#x", (unsigned long long)token,
           unsigned(surface->status));
 }
-void Decoder::pump(int timeout_ms) {
+void Decoder::pump(int timeout_ms, bool check_events) {
     check(failure_ == VA_STATUS_SUCCESS, "decoder session has failed", failure_);
     requeue();
+    auto drain_events = [&]() {
+        for (;;) {
+            v4l2_event event{};
+            if (call(fd_, VIDIOC_DQEVENT, &event) < 0) {
+                check(errno == EAGAIN || errno == ENOENT, "DQEVENT failed");
+                break;
+            }
+            if (event.type == V4L2_EVENT_SOURCE_CHANGE)
+                source_change_ = true;
+        }
+    };
+    bool has_pri = check_events || !capture_on_;
     if (timeout_ms) {
         pollfd p{fd_, POLLIN | POLLPRI | POLLOUT, 0};
         int ret;
@@ -293,16 +410,11 @@ void Decoder::pump(int timeout_ms) {
             ret = poll(&p, 1, timeout_ms);
         } while (ret < 0 && errno == EINTR);
         check(ret >= 0 && !(p.revents & POLLNVAL), "poll Iris failed");
+        if (p.revents & POLLPRI)
+            has_pri = true;
     }
-    for (;;) {
-        v4l2_event event{};
-        if (call(fd_, VIDIOC_DQEVENT, &event) < 0) {
-            check(errno == EAGAIN || errno == ENOENT, "DQEVENT failed");
-            break;
-        }
-        if (event.type == V4L2_EVENT_SOURCE_CHANGE)
-            source_change_ = true;
-    }
+    if (has_pri)
+        drain_events();
     if (source_change_ && !capture_on_) {
         try {
             configure_capture();
@@ -335,7 +447,11 @@ void Decoder::pump(int timeout_ms) {
     for (;;) {
         QueueBuffer q(CAPTURE);
         if (call(fd_, VIDIOC_DQBUF, &q.buffer) < 0) {
-            check(errno == EAGAIN || errno == EPIPE, "DQBUF CAPTURE failed");
+            int err = errno;
+            if (err == EPIPE)
+                drain_events();
+            errno = err;
+            check(err == EAGAIN || err == EPIPE, "DQBUF CAPTURE failed");
             break;
         }
         check(q.buffer.index < capture_.size(), "invalid CAPTURE index");
@@ -383,20 +499,32 @@ void Decoder::pump(int timeout_ms) {
         }
         if (q.buffer.flags & V4L2_BUF_FLAG_LAST) {
             last_ = true;
+            drain_events();
             break;
         }
     }
     check(!source_change_, "in-context dynamic resolution change not yet implemented",
           VA_STATUS_ERROR_UNIMPLEMENTED);
 }
-void Decoder::submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Surface> &surface) {
+void Decoder::submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Surface> &surface,
+                     unsigned dpb_hint) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!capture_on_ && dpb_hint)
+        dpb_hint_ = std::max(dpb_hint_, dpb_hint);
     // VLC allocates its renderer pool before creating the FFmpeg context,
     // which can pass zero render targets to VA. Preserve the allocation hint
     // on each surface as a preference, subject to the CAPTURE memory budget.
-    if (!capture_on_)
+    if (!capture_on_) {
+        unsigned cap_limit = downstream_vidc_ ? 32u : 64u;
+        unsigned extra = downstream_vidc_ ? 2u : 4u;
+        if (downstream_vidc_ && surface->allocation_count > cap_limit)
+            std::fprintf(
+                stderr,
+                "iris-vaapi: client surface pool %u exceeds downstream 32-buffer VB2 limit\n",
+                surface->allocation_count);
         preferred_pool_size_ =
-            std::min(64u, std::max(preferred_pool_size_, surface->allocation_count + 4));
+            std::min(cap_limit, std::max(preferred_pool_size_, surface->allocation_count + extra));
+    }
     pump(0);
     auto start = std::chrono::steady_clock::now();
     std::shared_ptr<Memory> slot;
@@ -447,7 +575,7 @@ void Decoder::submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Su
 void Decoder::refresh() {
     std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
     if (lock.owns_lock() && failure_ == VA_STATUS_SUCCESS)
-        pump(0);
+        pump(0, true);
 }
 void Decoder::finish() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -478,11 +606,11 @@ void Decoder::sync(const std::shared_ptr<Surface> &surface) {
         // Decode-order output makes each submitted picture independently
         // synchronizable. Never issue STOP based on an idle-time heuristic:
         // vaSyncSurface is not an end-of-stream notification.
-        lock.unlock();
         pollfd p{fd_, POLLIN | POLLPRI, 0};
+        lock.unlock();
         poll(&p, 1, 10);
         lock.lock();
-        pump(0);
+        pump(0, (p.revents & POLLPRI) != 0);
         check(!last_ || !surface->pending, "surface missing at LAST",
               VA_STATUS_ERROR_DECODING_ERROR);
     }

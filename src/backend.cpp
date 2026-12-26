@@ -67,6 +67,17 @@ struct ImageMapping {
         }
     }
 };
+struct ScopedUnlock {
+    std::recursive_mutex &m;
+    explicit ScopedUnlock(std::recursive_mutex &mutex) : m(mutex) {
+        m.unlock();
+    }
+    ~ScopedUnlock() {
+        m.lock();
+    }
+    ScopedUnlock(const ScopedUnlock &) = delete;
+    ScopedUnlock &operator=(const ScopedUnlock &) = delete;
+};
 template <class F> VAStatus guard(VADriverContextP ctx, F f) noexcept {
     try {
         auto &d = *static_cast<Driver *>(ctx->pDriverData);
@@ -768,14 +779,14 @@ template <class P> static void render_buffer(P &p, const std::shared_ptr<Buffer>
                   VA_STATUS_ERROR_INVALID_BUFFER);
             SliceType slice;
             slice.params = s;
-            slice.bytes.assign(b->data.begin() + off, b->data.begin() + off + n);
-            if (!std::is_same_v<P, Vp9Picture> && !std::is_same_v<P, Av1Picture> &&
-                slice.bytes.size() >= 4 && !slice.bytes[0] && !slice.bytes[1]) {
-                unsigned prefix = slice.bytes[2] == 1                      ? 3
-                                  : !slice.bytes[2] && slice.bytes[3] == 1 ? 4
-                                                                           : 0;
-                slice.bytes.erase(slice.bytes.begin(), slice.bytes.begin() + prefix);
+            size_t prefix = 0;
+            if (!std::is_same_v<P, Vp9Picture> && !std::is_same_v<P, Av1Picture> && n >= 4 &&
+                !b->data[off] && !b->data[off + 1]) {
+                prefix = b->data[off + 2] == 1                        ? 3
+                         : !b->data[off + 2] && b->data[off + 3] == 1 ? 4
+                                                                      : 0;
             }
+            slice.bytes.assign(b->data.begin() + off + prefix, b->data.begin() + off + n);
             p.slices.push_back(std::move(slice));
         }
         p.pending_slices.clear();
@@ -906,34 +917,71 @@ API(
         target->encode_task = task;
         reconstruction->encode_task = task;
         return VA_STATUS_SUCCESS;
-    } try {
+    } bool submitted = false;
+    try {
         // Do not cache parameter sets from a rejected picture: the firmware
         // has not received them. Commit only after successful submission.
-        if (is_av1(c->profile)) {
+        // Pre-mark target->pending before unlocking the global driver mutex so
+        // concurrent vaSyncSurface() cannot return early; serialize per-context
+        // codec state and submission under c->submit_mutex outside d.mutex.
+        auto decoder = c->decoder;
+        auto profile = c->profile;
+        auto internal_profile = c->internal_profile;
+        unsigned width = c->width, height = c->height;
+        if (is_av1(profile)) {
             check(c->av1_picture.has_params, "AV1 picture parameters missing",
                   VA_STATUS_ERROR_INVALID_BUFFER);
             check(surface(d, c->av1_picture.params.current_frame) == target,
                   "AV1 current frame does not match target", VA_STATUS_ERROR_INVALID_SURFACE);
-            unsigned fourcc = c->av1_picture.params.bit_depth_idx == 1 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
-            check(fourcc == target->fourcc,
-                  "AV1 bit depth does not match target", VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
-            auto next_state = c->av1;
-            auto bytes = av1_bitstream(c->av1_picture, next_state, c->width, c->height);
-            c->decoder->submit(bytes, target);
-            c->av1 = std::move(next_state);
-        } else if (is_vp9(c->profile)) {
-            auto bytes = vp9_bitstream(c->profile, c->vp9_picture);
-            c->decoder->submit(bytes, target);
-        } else if (is_hevc(c->profile)) {
-            auto next_state = c->hevc;
-            auto bytes = hevc_bitstream(c->internal_profile, c->hevc_picture, next_state);
-            c->decoder->submit(bytes, target);
-            c->hevc = std::move(next_state);
-        } else {
-            auto next_state = c->h264;
-            auto bytes = h264_bitstream(c->profile, c->picture, next_state);
-            c->decoder->submit(bytes, target);
-            c->h264 = std::move(next_state);
+            unsigned fourcc =
+                c->av1_picture.params.bit_depth_idx == 1 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+            check(fourcc == target->fourcc, "AV1 bit depth does not match target",
+                  VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+        }
+        auto av1_pic = std::move(c->av1_picture);
+        auto vp9_pic = std::move(c->vp9_picture);
+        auto hevc_pic = std::move(c->hevc_picture);
+        auto h264_pic = std::move(c->picture);
+        c->av1_picture = {};
+        c->vp9_picture = {};
+        c->hevc_picture = {};
+        c->picture = {};
+        target->status = VA_STATUS_SUCCESS;
+        target->pending = true;
+        {
+            ScopedUnlock unlock(d.mutex);
+            std::lock_guard<std::mutex> ctx_lock(c->submit_mutex);
+            if (is_av1(profile)) {
+                auto next_state = c->av1;
+                auto bytes = av1_bitstream(av1_pic, next_state, width, height);
+                decoder->submit(bytes, target, 8u);
+                submitted = true;
+                c->av1 = std::move(next_state);
+            } else if (is_vp9(profile)) {
+                auto bytes = vp9_bitstream(profile, vp9_pic);
+                decoder->submit(bytes, target, 8u);
+                submitted = true;
+            } else if (is_hevc(profile)) {
+                auto next_state = c->hevc;
+                auto bytes = hevc_bitstream(internal_profile, hevc_pic, next_state);
+                unsigned dpb_hint =
+                    std::min(16u, unsigned(hevc_pic.params.sps_max_dec_pic_buffering_minus1) + 1u);
+                decoder->submit(bytes, target, dpb_hint);
+                submitted = true;
+                c->hevc = std::move(next_state);
+            } else {
+                bool grow_dpb = c->h264.started && h264_pic.has_params &&
+                                h264_wanted_dpb(h264_pic.params) > c->h264.max_dpb;
+                auto next_state = grow_dpb ? H264State{} : c->h264;
+                if (grow_dpb)
+                    next_state.max_dpb = h264_wanted_dpb(h264_pic.params);
+                auto bytes = h264_bitstream(profile, h264_pic, next_state);
+                if (grow_dpb)
+                    decoder->reopen();
+                decoder->submit(bytes, target, next_state.max_dpb);
+                submitted = true;
+                c->h264 = std::move(next_state);
+            }
         }
         // Chromium's cached NativePixmap output does not call vaSyncSurface
         // after submission. Complete decode and copy before publishing success;
@@ -941,10 +989,16 @@ API(
         if (target->persistent_export)
             synchronize(d, target);
     } catch (const Error &e) {
-        target->status = e.status;
+        if (!submitted) {
+            target->pending = false;
+            target->status = e.status;
+        }
         throw;
     } catch (...) {
-        target->status = VA_STATUS_ERROR_DECODING_ERROR;
+        if (!submitted) {
+            target->pending = false;
+            target->status = VA_STATUS_ERROR_DECODING_ERROR;
+        }
         throw;
     } return VA_STATUS_SUCCESS;)
 API(sync_surface, (VADriverContextP ctx, VASurfaceID id), synchronize(d, surface(d, id));
