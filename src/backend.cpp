@@ -919,20 +919,24 @@ API(
                   "AV1 bit depth does not match target", VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
             auto next_state = c->av1;
             auto bytes = av1_bitstream(c->av1_picture, next_state, c->width, c->height);
-            c->decoder->submit(bytes, target);
+            c->decoder->submit(bytes, target, 8u);
             c->av1 = std::move(next_state);
         } else if (is_vp9(c->profile)) {
             auto bytes = vp9_bitstream(c->profile, c->vp9_picture);
-            c->decoder->submit(bytes, target);
+            c->decoder->submit(bytes, target, 8u);
         } else if (is_hevc(c->profile)) {
             auto next_state = c->hevc;
             auto bytes = hevc_bitstream(c->internal_profile, c->hevc_picture, next_state);
-            c->decoder->submit(bytes, target);
+            unsigned dpb_hint = std::min(
+                16u, unsigned(c->hevc_picture.params.sps_max_dec_pic_buffering_minus1) + 1u);
+            c->decoder->submit(bytes, target, dpb_hint);
             c->hevc = std::move(next_state);
         } else {
             auto next_state = c->h264;
             auto bytes = h264_bitstream(c->profile, c->picture, next_state);
-            c->decoder->submit(bytes, target);
+            unsigned dpb_hint =
+                std::min(16u, std::max<unsigned>(c->picture.params.num_ref_frames, 1u) + 1u);
+            c->decoder->submit(bytes, target, dpb_hint);
             c->h264 = std::move(next_state);
         }
         // Chromium's cached NativePixmap output does not call vaSyncSurface
