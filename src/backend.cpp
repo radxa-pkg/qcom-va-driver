@@ -930,10 +930,9 @@ API(
             c->decoder->submit(bytes, target);
             c->hevc = std::move(next_state);
         } else {
-            auto next_state = c->h264;
-            auto bytes = h264_bitstream(c->profile, c->picture, next_state);
-            c->decoder->submit(bytes, target);
-            c->h264 = std::move(next_state);
+            submit_h264_picture(
+                c->profile, c->picture, c->h264, [&] { c->decoder->reopen(); },
+                [&](const std::vector<uint8_t> &bytes) { c->decoder->submit(bytes, target); });
         }
         // Chromium's cached NativePixmap output does not call vaSyncSurface
         // after submission. Complete decode and copy before publishing success;

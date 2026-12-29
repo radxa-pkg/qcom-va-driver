@@ -80,6 +80,9 @@ test('MSM allocation cache modes', msm_allocation_test)
 capture_pool_test = executable('capture-pool-test', 'tests/decoder/capture-pool.cpp',
   dependencies: [va, drm, threads], cpp_args: ['-UNDEBUG'], build_by_default: false)
 test('Decoder CAPTURE memory budget', capture_pool_test)
+h264_dpb_test = executable('h264-dpb-test', 'tests/decoder/h264-dpb.cpp', 'src/h264.cpp',
+  dependencies: [va, drm, threads], cpp_args: ['-UNDEBUG'], build_by_default: false)
+test('H264 DPB level sizing and reopen state', h264_dpb_test)
 driver_install_dir = get_option('libdir') / 'dri'
 
 shared_library(
