@@ -134,8 +134,31 @@ struct Picture {
     std::vector<VASliceParameterBufferH264> pending_slices;
     std::vector<Slice> slices;
 };
+struct H264LevelDpb {
+    unsigned level_idc;
+    unsigned max_dpb;
+};
+inline H264LevelDpb h264_level_and_dpb(const VAPictureParameterBufferH264 &p) {
+    unsigned pic_mbs = (unsigned(p.picture_width_in_mbs_minus1) + 1u) *
+                       (unsigned(p.picture_height_in_mbs_minus1) + 1u);
+    // ITU-T H.264 Table A-1: Level 5.1 has MaxFS = 36864, MaxDpbMbs = 184320.
+    unsigned l51_max_dpb = std::min(16u, std::max(1u, 184320u / std::max(1u, pic_mbs)));
+    if (pic_mbs <= 36864u && p.num_ref_frames <= l51_max_dpb) {
+        unsigned dpb = std::min(l51_max_dpb, std::max<unsigned>(p.num_ref_frames, 1u) + 1u);
+        return {51u, std::max<unsigned>(dpb, p.num_ref_frames)};
+    }
+    // Level 6.0 has MaxFS = 139264, MaxDpbMbs = 696320.
+    unsigned l60_max_dpb = std::min(16u, std::max(1u, 696320u / std::max(1u, pic_mbs)));
+    check(pic_mbs <= 139264u && p.num_ref_frames <= l60_max_dpb,
+          "H264 picture size or reference count exceeds Level 6.0 DPB limit",
+          VA_STATUS_ERROR_INVALID_BUFFER);
+    unsigned dpb = std::min(l60_max_dpb, std::max<unsigned>(p.num_ref_frames, 1u) + 1u);
+    return {60u, std::max<unsigned>(dpb, p.num_ref_frames)};
+}
 struct H264State {
     bool started = false;
+    unsigned level_idc = 0;
+    unsigned max_dpb = 0;
     std::vector<uint8_t> sps;
     std::map<unsigned, std::vector<uint8_t>> pps;
 };
@@ -201,6 +224,31 @@ std::vector<uint8_t> av1_bitstream(const Av1Picture &picture, Av1State &state, u
                                   unsigned height);
 std::vector<uint8_t> vp9_bitstream(VAProfile profile, const Vp9Picture &picture);
 std::vector<uint8_t> h264_bitstream(VAProfile profile, const Picture &picture, H264State &state);
+template <class Reopen, class Submit>
+void submit_h264_picture(VAProfile profile, const Picture &picture, H264State &state,
+                         Reopen &&reopen, Submit &&submit) {
+    bool grow_session = false;
+    H264LevelDpb req{};
+    if (state.started && picture.has_params) {
+        req = h264_level_and_dpb(picture.params);
+        grow_session = req.max_dpb > state.max_dpb || req.level_idc > state.level_idc;
+    }
+    auto next_state = grow_session ? H264State{} : state;
+    if (grow_session) {
+        next_state.level_idc = std::max(state.level_idc, req.level_idc);
+        next_state.max_dpb = std::max(state.max_dpb, req.max_dpb);
+    }
+    auto bytes = h264_bitstream(profile, picture, next_state);
+    if (grow_session) {
+        reopen();
+        // Once reopen() succeeds, the previous V4L2 session and its cached
+        // parameter sets are gone. Invalidate state immediately so a subsequent
+        // submit() failure cannot leave stale SPS/PPS caches for the new session.
+        state = H264State{};
+    }
+    submit(bytes);
+    state = std::move(next_state);
+}
 std::vector<uint8_t> hevc_bitstream(VAProfile profile, const HevcPicture &picture,
                                     HevcState &state);
 
@@ -215,6 +263,8 @@ inline unsigned capture_pool_size(unsigned preferred, unsigned minimum, size_t b
     return std::min(std::max(preferred, minimum), limit);
 }
 class Decoder {
+    std::string device_;
+    VAProfile profile_;
     int fd_ = -1;
     int render_fd_; // Borrowed from the VA display, which outlives the decoder.
     FILE *dump_ = nullptr;
@@ -227,6 +277,7 @@ class Decoder {
     std::vector<std::shared_ptr<Memory>> output_, capture_;
     std::map<uint64_t, std::shared_ptr<Surface>> pending_;
     SurfaceCopier copier_;
+    void open_session();
     void allocate(unsigned type, unsigned count, std::vector<std::shared_ptr<Memory>> &pool);
     void configure_capture();
     void pump(int timeout_ms);
@@ -238,6 +289,7 @@ class Decoder {
     Decoder(const std::string &device, unsigned width, unsigned height, unsigned surfaces,
             VAProfile profile, unsigned rt_format, int render_fd);
     ~Decoder();
+    void reopen();
     void submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Surface> &surface);
     void sync(const std::shared_ptr<Surface> &surface);
     void finish();

@@ -101,13 +101,8 @@ std::string find_device(bool &av1) {
     }
     throw Error(VA_STATUS_ERROR_OPERATION_FAILED, "no Iris stateful H264 decoder found");
 }
-Decoder::Decoder(const std::string &device, unsigned width, unsigned height, unsigned surfaces,
-                 VAProfile profile, unsigned rt_format, int render_fd)
-    : render_fd_(render_fd), width_(width), height_(height),
-      preferred_pool_size_(std::min(64u, std::max(32u, surfaces + 4))),
-      fourcc_(rt_format == VA_RT_FORMAT_YUV420_10 ? VA_FOURCC_P010 : VA_FOURCC_NV12),
-      copier_(render_fd) {
-    fd_ = open(device.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+void Decoder::open_session() {
+    fd_ = open(device_.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     check(fd_ >= 0, "open Iris decoder");
     try {
         v4l2_event_subscription sub{};
@@ -115,12 +110,12 @@ Decoder::Decoder(const std::string &device, unsigned width, unsigned height, uns
         checked(fd_, VIDIOC_SUBSCRIBE_EVENT, &sub, "SUBSCRIBE SOURCE_CHANGE");
         v4l2_format fmt{};
         fmt.type = OUTPUT;
-        fmt.fmt.pix_mp.width = width;
-        fmt.fmt.pix_mp.height = height;
-        fmt.fmt.pix_mp.pixelformat = is_av1(profile)    ? V4L2_PIX_FMT_AV1
-                                     : is_vp9(profile)  ? V4L2_PIX_FMT_VP9
-                                     : is_hevc(profile) ? V4L2_PIX_FMT_HEVC
-                                                        : V4L2_PIX_FMT_H264;
+        fmt.fmt.pix_mp.width = width_;
+        fmt.fmt.pix_mp.height = height_;
+        fmt.fmt.pix_mp.pixelformat = is_av1(profile_)    ? V4L2_PIX_FMT_AV1
+                                     : is_vp9(profile_)  ? V4L2_PIX_FMT_VP9
+                                     : is_hevc(profile_) ? V4L2_PIX_FMT_HEVC
+                                                         : V4L2_PIX_FMT_H264;
         unsigned codec = fmt.fmt.pix_mp.pixelformat;
         fmt.fmt.pix_mp.num_planes = 1;
         checked(fd_, VIDIOC_S_FMT, &fmt, "S_FMT OUTPUT");
@@ -137,13 +132,82 @@ Decoder::Decoder(const std::string &device, unsigned width, unsigned height, uns
         unsigned type = OUTPUT;
         checked(fd_, VIDIOC_STREAMON, &type, "STREAMON OUTPUT");
         output_on_ = true;
-        if (const char *path = std::getenv("IRIS_VAAPI_DUMP"))
-            dump_ = fopen(path, "wb");
-        trace("Iris session %s %ux%u output-buffers=%zu", device.c_str(), width, height,
+        trace("Iris session %s %ux%u output-buffers=%zu", device_.c_str(), width_, height_,
               output_.size());
     } catch (...) {
+        output_.clear();
+        output_on_ = false;
         close(fd_);
         fd_ = -1;
+        throw;
+    }
+}
+Decoder::Decoder(const std::string &device, unsigned width, unsigned height, unsigned surfaces,
+                 VAProfile profile, unsigned rt_format, int render_fd)
+    : device_(device), profile_(profile), render_fd_(render_fd), width_(width), height_(height),
+      preferred_pool_size_(std::min(64u, std::max(32u, surfaces + 4))),
+      fourcc_(rt_format == VA_RT_FORMAT_YUV420_10 ? VA_FOURCC_P010 : VA_FOURCC_NV12),
+      copier_(render_fd) {
+    open_session();
+    if (const char *path = std::getenv("IRIS_VAAPI_DUMP"))
+        dump_ = fopen(path, "wb");
+}
+void Decoder::reopen() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    check(failure_ == VA_STATUS_SUCCESS, "decoder session has failed", failure_);
+    try {
+        if (capture_on_) {
+            // Unlike sync() during steady-state playback, reopen() is explicitly
+            // ending the current V4L2 session before opening a new one at an
+            // intra picture. Run the standard V4L2 stateful decoder drain
+            // sequence (V4L2_DEC_CMD_STOP -> V4L2_BUF_FLAG_LAST / EPIPE) and
+            // propagate any drain failure rather than silently continuing.
+            v4l2_decoder_cmd cmd{};
+            cmd.cmd = V4L2_DEC_CMD_STOP;
+            checked(fd_, VIDIOC_DECODER_CMD, &cmd, "DECODER_CMD STOP");
+            auto start = std::chrono::steady_clock::now();
+            while (!last_) {
+                check(!expired(start), "decoder drain timeout before reopen",
+                      VA_STATUS_ERROR_TIMEDOUT);
+                pump(20);
+            }
+            check(pending_.empty(), "pending pictures missing at LAST before reopen",
+                  VA_STATUS_ERROR_DECODING_ERROR);
+        } else {
+            auto start = std::chrono::steady_clock::now();
+            while (!pending_.empty()) {
+                check(!expired(start), "pending pictures before decoder reopen",
+                      VA_STATUS_ERROR_TIMEDOUT);
+                pump(20);
+            }
+        }
+    } catch (const Error &e) {
+        fail(e.status);
+        throw;
+    } catch (...) {
+        fail(VA_STATUS_ERROR_DECODING_ERROR);
+        throw;
+    }
+    if (fd_ >= 0) {
+        unsigned type = OUTPUT;
+        if (output_on_)
+            call(fd_, VIDIOC_STREAMOFF, &type);
+        type = CAPTURE;
+        if (capture_on_)
+            call(fd_, VIDIOC_STREAMOFF, &type);
+        close(fd_);
+        fd_ = -1;
+    }
+    output_on_ = capture_on_ = source_change_ = last_ = false;
+    capture_.clear();
+    output_.clear();
+    try {
+        open_session();
+    } catch (const Error &e) {
+        fail(e.status);
+        throw;
+    } catch (...) {
+        fail(VA_STATUS_ERROR_OPERATION_FAILED);
         throw;
     }
 }
@@ -335,6 +399,8 @@ void Decoder::pump(int timeout_ms) {
     for (;;) {
         QueueBuffer q(CAPTURE);
         if (call(fd_, VIDIOC_DQBUF, &q.buffer) < 0) {
+            if (errno == EPIPE)
+                last_ = true;
             check(errno == EAGAIN || errno == EPIPE, "DQBUF CAPTURE failed");
             break;
         }
@@ -478,8 +544,8 @@ void Decoder::sync(const std::shared_ptr<Surface> &surface) {
         // Decode-order output makes each submitted picture independently
         // synchronizable. Never issue STOP based on an idle-time heuristic:
         // vaSyncSurface is not an end-of-stream notification.
-        lock.unlock();
         pollfd p{fd_, POLLIN | POLLPRI, 0};
+        lock.unlock();
         poll(&p, 1, 10);
         lock.lock();
         pump(0);

@@ -222,11 +222,14 @@ std::vector<uint8_t> h264_bitstream(VAProfile profile, const Picture &pic, H264S
     unsigned profile_idc = profile == VAProfileH264High   ? 100
                            : profile == VAProfileH264Main ? 77
                                                           : 66;
+    H264LevelDpb req = h264_level_and_dpb(p);
+    unsigned level_idc = std::max(state.level_idc, req.level_idc);
+    unsigned max_dpb = std::max(state.max_dpb, req.max_dpb);
     std::vector<uint8_t> out;
     Bits sps;
     sps.bits(profile_idc, 8);
     sps.bits(profile_idc == 66 ? 0xc0 : 0, 8);
-    sps.bits(51, 8); // A conservative decoding level, independent of absent original level_idc.
+    sps.bits(level_idc, 8); // Level 5.1 (or 6.0 when required by resolution/DPB).
     sps.ue(0);
     if (profile_idc >= 100) {
         sps.ue(1);
@@ -249,15 +252,37 @@ std::vector<uint8_t> h264_bitstream(VAProfile profile, const Picture &pic, H264S
         sps.bit(s.mb_adaptive_frame_field_flag);
     sps.bit(s.direct_8x8_inference_flag);
     sps.bit(0); // VA owns presentation cropping; coded pixels are retained.
-    sps.bit(0); // VUI is absent from VA parameters; use the standard inferred DPB limit.
+    // Emit minimal VUI bitstream_restriction so stateful firmware sizes DPB from
+    // actual num_ref_frames rather than Level 5.1 worst-case (18 frames), while
+    // keeping level_idc/max_dpb monotonically non-decreasing within a session.
+    sps.bit(1);      // vui_parameters_present_flag
+    sps.bit(0);      // aspect_ratio_info_present_flag
+    sps.bit(0);      // overscan_info_present_flag
+    sps.bit(0);      // video_signal_type_present_flag
+    sps.bit(0);      // chroma_loc_info_present_flag
+    sps.bit(0);      // timing_info_present_flag
+    sps.bit(0);      // nal_hrd_parameters_present_flag
+    sps.bit(0);      // vcl_hrd_parameters_present_flag
+    sps.bit(0);      // pic_struct_present_flag
+    sps.bit(1);      // bitstream_restriction_flag
+    sps.bit(1);      // motion_vectors_over_pic_boundaries_flag
+    sps.ue(0);       // max_bytes_per_pic_denom
+    sps.ue(0);       // max_bits_per_mb_denom
+    sps.ue(15);      // log2_max_mv_length_horizontal (spec range 0..15)
+    sps.ue(15);      // log2_max_mv_length_vertical (spec range 0..15)
+    sps.ue(max_dpb); // max_num_reorder_frames
+    sps.ue(max_dpb); // max_dec_frame_buffering
     std::vector<uint8_t> new_sps;
     sps.nal(new_sps, 0x67);
     if (new_sps != state.sps) {
-        trace("H264 SPS profile=%u original-poc=%u rewritten-poc=%u", profile_idc,
-              s.pic_order_cnt_type, rewrite ? 0 : s.pic_order_cnt_type);
+        trace("H264 SPS profile=%u level=%u original-poc=%u rewritten-poc=%u max-dpb=%u",
+              profile_idc, level_idc, s.pic_order_cnt_type, rewrite ? 0 : s.pic_order_cnt_type,
+              max_dpb);
         out.insert(out.end(), new_sps.begin(), new_sps.end());
         state.sps = new_sps;
     }
+    state.level_idc = level_idc;
+    state.max_dpb = max_dpb;
 
     std::map<unsigned, std::pair<int, int>> pps_defaults;
     for (const auto &slice : pic.slices) {
